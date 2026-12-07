@@ -1,0 +1,1012 @@
+"""Core Antigravity local store: project discovery, workspace move, bundle export/import, diff."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import tempfile
+import uuid
+import zipfile
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from .paths import (
+    AntigravityPaths,
+    folder_basename,
+    normalize_windows_path_key,
+    uri_to_windows_path,
+    windows_path_to_uris,
+)
+from .proto_wire import (
+    ProtoWireError,
+    rewrite_raw_summary,
+    rewrite_trajectory_metadata,
+    upsert_agyhub_summaries,
+)
+from .safety import (
+    SafetyError,
+    assert_antigravity_closed,
+    create_snapshot,
+    validate_conversation_db_schema,
+    validate_summaries_schema,
+)
+
+
+BUNDLE_FORMAT_VERSION = 1
+_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_ANNOT_TITLE_RE = re.compile(r'title\s*:\s*"((?:\\.|[^"\\])*)"')
+
+
+class StoreError(RuntimeError):
+    """Raised on logical errors in local store or bundle operations."""
+
+
+@dataclass
+class ProjectInfo:
+    id: str
+    name: str
+    folder_uri: str
+    local_path: str
+    path_key: str
+    folder_name: str
+    exists_on_disk: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _sha256_file(path: Path) -> str:
+    if not path.exists():
+        return ""
+    st = path.stat()
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _HASH_CACHE.get(cache_key)
+    if cached:
+        return cached
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(262144), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    _HASH_CACHE[cache_key] = digest
+    return digest
+
+
+def _dir_size(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for root, _, files in os.walk(path):
+        for fname in files:
+            try:
+                total += os.path.getsize(os.path.join(root, fname))
+            except OSError:
+                pass
+    return total
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+
+
+def _encode_cell(val: Any) -> Any:
+    if isinstance(val, bytes):
+        return {"__b64__": base64.b64encode(val).decode("ascii")}
+    return val
+
+
+def _decode_cell(val: Any) -> Any:
+    if isinstance(val, dict) and set(val.keys()) == {"__b64__"}:
+        return base64.b64decode(val["__b64__"])
+    return val
+
+
+def _parse_annotation_flags(path: Path) -> dict[str, Any]:
+    flags = {"archived": False, "pinned": False, "starred": False, "custom_title": ""}
+    if not path.exists():
+        return flags
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return flags
+    m = _ANNOT_TITLE_RE.search(text)
+    if m:
+        try:
+            flags["custom_title"] = json.loads(f'"{m.group(1)}"')
+        except Exception:
+            flags["custom_title"] = m.group(1)
+    if re.search(r"\barchived\s*:\s*true\b", text):
+        flags["archived"] = True
+    if re.search(r"\bpinned\s*:\s*true\b", text):
+        flags["pinned"] = True
+    if re.search(r"\bstarred\s*:\s*true\b", text):
+        flags["starred"] = True
+    return flags
+
+
+def list_projects(paths: AntigravityPaths) -> list[ProjectInfo]:
+    """Load all non-sidecar workspace projects from config/projects/*.json."""
+    if not paths.projects_dir.exists():
+        return []
+    projects: list[ProjectInfo] = []
+    for pfile in sorted(paths.projects_dir.glob("*.json")):
+        try:
+            data = json.loads(pfile.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("sidecar"):
+            continue
+        resources = (data.get("projectResources") or {}).get("resources") or []
+        folder_uri = ""
+        for r in resources:
+            if isinstance(r, dict) and r.get("folderUri"):
+                folder_uri = r["folderUri"]
+                break
+        if not folder_uri:
+            continue
+        try:
+            local_path = uri_to_windows_path(folder_uri)
+            path_key = normalize_windows_path_key(local_path)
+        except ValueError:
+            continue
+        projects.append(
+            ProjectInfo(
+                id=str(data.get("id") or pfile.stem),
+                name=str(data.get("name") or folder_basename(local_path)),
+                folder_uri=folder_uri,
+                local_path=local_path,
+                path_key=path_key,
+                folder_name=folder_basename(local_path),
+                exists_on_disk=Path(local_path).exists(),
+            )
+        )
+    projects.sort(key=lambda p: (p.name.lower(), p.local_path.lower()))
+    return projects
+
+
+def register_project(
+    paths: AntigravityPaths,
+    local_path: str,
+    name: str | None = None,
+) -> tuple[ProjectInfo, Path]:
+    """Register a Windows directory as an Antigravity project in config/projects/."""
+    _, uri_encoded = windows_path_to_uris(local_path)
+    clean_path = uri_to_windows_path(uri_encoded)
+    path_key = normalize_windows_path_key(clean_path)
+
+    for existing in list_projects(paths):
+        if existing.path_key == path_key:
+            return existing, paths.projects_dir / f"{existing.id}.json"
+
+    proj_id = str(uuid.uuid4())
+    proj_name = (name or folder_basename(clean_path)).strip() or folder_basename(clean_path)
+    payload = {
+        "id": proj_id,
+        "name": proj_name,
+        "projectResources": {"resources": [{"folderUri": uri_encoded}]},
+        "permissionGrants": {"v2Migrated": True},
+        "settings": {},
+        "isWorkspaceOnly": False,
+    }
+    paths.projects_dir.mkdir(parents=True, exist_ok=True)
+    proj_file = paths.projects_dir / f"{proj_id}.json"
+    _atomic_write_bytes(
+        proj_file,
+        (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    )
+    info = ProjectInfo(
+        id=proj_id,
+        name=proj_name,
+        folder_uri=uri_encoded,
+        local_path=clean_path,
+        path_key=path_key,
+        folder_name=folder_basename(clean_path),
+        exists_on_disk=Path(clean_path).exists(),
+    )
+    return info, proj_file
+
+
+def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> list[dict[str, Any]]:
+    """Read-only scan of all Antigravity conversations and their metadata."""
+    if not paths.summaries_db.exists():
+        return []
+
+    projects = list_projects(paths)
+    proj_by_id = {p.id: p for p in projects}
+
+    con = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            """
+            SELECT conversation_id, title, preview, step_count, last_modified_time,
+                   workspace_uris, status, project_id, parent_conversation_id,
+                   nesting_depth, group_id
+            FROM conversation_summaries
+            ORDER BY last_modified_time DESC
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    children_map: dict[str, list[str]] = {}
+    for r in rows:
+        parent = r["parent_conversation_id"] or ""
+        if parent:
+            children_map.setdefault(parent, []).append(r["conversation_id"])
+
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        cid = r["conversation_id"]
+        try:
+            uris = json.loads(r["workspace_uris"] or "[]")
+            if not isinstance(uris, list):
+                uris = []
+        except Exception:
+            uris = []
+        primary_uri = uris[0] if uris else ""
+        local_path = ""
+        path_key = ""
+        if primary_uri:
+            try:
+                local_path = uri_to_windows_path(primary_uri)
+                path_key = normalize_windows_path_key(local_path)
+            except ValueError:
+                local_path = primary_uri
+
+        proj = proj_by_id.get(r["project_id"] or "")
+        if not local_path and proj:
+            local_path = proj.local_path
+            path_key = proj.path_key
+
+        cdb = paths.conversation_db(cid)
+        bdir = paths.brain_conv_dir(cid)
+        afile = paths.annotation_file(cid)
+        flags = _parse_annotation_flags(afile)
+
+        db_size = cdb.stat().st_size if cdb.exists() else 0
+        brain_size = _dir_size(bdir) if bdir.exists() else 0
+
+        result.append(
+            {
+                "conversation_id": cid,
+                "title": flags["custom_title"] or r["title"] or r["preview"] or "(无标题对话)",
+                "preview": r["preview"] or "",
+                "step_count": int(r["step_count"] or 0),
+                "last_modified_time": str(r["last_modified_time"] or ""),
+                "workspace_uris": uris,
+                "folder_uri": primary_uri or (proj.folder_uri if proj else ""),
+                "local_path": local_path,
+                "path_key": path_key,
+                "project_id": r["project_id"] or "",
+                "project_name": proj.name if proj else (folder_basename(local_path) if local_path else "未绑定项目"),
+                "parent_conversation_id": r["parent_conversation_id"] or "",
+                "nesting_depth": int(r["nesting_depth"] or 0),
+                "child_ids": children_map.get(cid, []),
+                "status": r["status"] or "",
+                "archived": flags["archived"],
+                "pinned": flags["pinned"],
+                "starred": flags["starred"],
+                "has_db": cdb.exists(),
+                "has_brain": bdir.exists(),
+                "has_annotation": afile.exists(),
+                "db_size": db_size,
+                "brain_size": brain_size,
+                "db_sha256": _sha256_file(cdb) if (include_hashes and cdb.exists()) else "",
+            }
+        )
+    return result
+
+
+def expand_with_children(
+    paths: AntigravityPaths,
+    conversation_ids: Iterable[str],
+    include_children: bool = True,
+) -> list[str]:
+    """Expand requested conversation IDs to include descendant subagent conversations."""
+    ordered = list(dict.fromkeys(conversation_ids))
+    if not include_children or not paths.summaries_db.exists():
+        return ordered
+
+    con = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT conversation_id, parent_conversation_id FROM conversation_summaries WHERE parent_conversation_id != ''"
+        ).fetchall()
+    finally:
+        con.close()
+
+    by_parent: dict[str, list[str]] = {}
+    for cid, pid in rows:
+        by_parent.setdefault(pid, []).append(cid)
+
+    seen = set(ordered)
+    queue = list(ordered)
+    while queue:
+        cur = queue.pop(0)
+        for child in by_parent.get(cur, []):
+            if child not in seen:
+                seen.add(child)
+                ordered.append(child)
+                queue.append(child)
+    return ordered
+
+
+def _rewrite_single_conv_db(
+    db_path: Path,
+    uri_plain: str,
+    uri_encoded: str,
+    project_id: str,
+) -> None:
+    validate_conversation_db_schema(db_path)
+    con = sqlite3.connect(str(db_path))
+    try:
+        row = con.execute(
+            "SELECT data FROM trajectory_metadata_blob WHERE id='main'"
+        ).fetchone()
+        if not row or not row[0]:
+            raise StoreError(f"{db_path.name} 缺少 trajectory_metadata_blob(id='main')")
+        new_blob = rewrite_trajectory_metadata(
+            row[0], uri_plain, uri_encoded, project_id, strict_fingerprint=True
+        )
+        con.execute(
+            "UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'",
+            (new_blob,),
+        )
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        con.close()
+
+
+def _remove_wal_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        side = db_path.with_name(db_path.name + suffix)
+        if side.exists():
+            try:
+                side.unlink()
+            except OSError:
+                pass
+
+
+def move_conversations(
+    paths: AntigravityPaths,
+    conversation_ids: list[str],
+    target_project_id: str,
+    *,
+    include_children: bool = True,
+    skip_process_check: bool = False,
+) -> dict[str, Any]:
+    """Move selected local conversations to another registered local workspace/project."""
+    if not conversation_ids:
+        raise StoreError("请至少选择一条对话。")
+
+    assert_antigravity_closed(skip_process_check=skip_process_check)
+    validate_summaries_schema(paths)
+
+    projects = {p.id: p for p in list_projects(paths)}
+    target = projects.get(target_project_id)
+    if not target:
+        raise StoreError(f"目标工作区不存在: {target_project_id}")
+
+    uri_plain, uri_encoded = windows_path_to_uris(target.local_path)
+    target_ids = expand_with_children(paths, conversation_ids, include_children=include_children)
+
+    # Pre-validate every conversation DB before writing anything
+    for cid in target_ids:
+        validate_conversation_db_schema(paths.conversation_db(cid))
+
+    snapshot = create_snapshot(
+        paths,
+        action=f"move_to_{target.name}",
+        conversation_ids=target_ids,
+        include_brain=False,
+    )
+
+    hub_updates: dict[str, bytes] = {}
+
+    # 1. Rewrite each conversation's own .db
+    for cid in target_ids:
+        _rewrite_single_conv_db(paths.conversation_db(cid), uri_plain, uri_encoded, target.id)
+
+    # 2. Rewrite conversation_summaries.db (summaries table + FTS5 metadata row)
+    con = sqlite3.connect(str(paths.summaries_db))
+    con.row_factory = sqlite3.Row
+    try:
+        fts_cols = [r[1] for r in con.execute("PRAGMA table_info(conversations_fts)").fetchall()]
+        with con:
+            for cid in target_ids:
+                srow = con.execute(
+                    "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?",
+                    (cid,),
+                ).fetchone()
+                if not srow:
+                    raise StoreError(f"conversation_summaries.db 中未找到对话 {cid}")
+
+                raw_blob = srow["raw_summary"]
+                if raw_blob:
+                    new_raw = rewrite_raw_summary(
+                        raw_blob, uri_plain, uri_encoded, target.id, strict_fingerprint=True
+                    )
+                    hub_updates[cid] = new_raw
+                else:
+                    new_raw = raw_blob
+
+                con.execute(
+                    """
+                    UPDATE conversation_summaries
+                    SET workspace_uris = ?, project_id = ?, raw_summary = ?
+                    WHERE conversation_id = ?
+                    """,
+                    (json.dumps([uri_encoded]), target.id, new_raw, cid),
+                )
+
+                # Update FTS5 metadata row (chunk_index = -1) via safe DELETE + INSERT
+                meta_fts = con.execute(
+                    "SELECT * FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1",
+                    (cid,),
+                ).fetchall()
+                if meta_fts:
+                    updated_rows = []
+                    for frow in meta_fts:
+                        row_dict = dict(frow)
+                        row_dict["workspace"] = target.folder_name
+                        row_dict["project"] = target.name
+                        updated_rows.append(row_dict)
+                    con.execute(
+                        "DELETE FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1",
+                        (cid,),
+                    )
+                    col_sql = ", ".join(f'"{c}"' for c in fts_cols)
+                    placeholders = ", ".join("?" for _ in fts_cols)
+                    for rd in updated_rows:
+                        con.execute(
+                            f"INSERT INTO conversations_fts ({col_sql}) VALUES ({placeholders})",
+                            [rd.get(c, "") for c in fts_cols],
+                        )
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        con.close()
+
+    # 3. Update agyhub_summaries_proto.pb
+    if hub_updates:
+        old_pb = paths.hub_summaries_pb.read_bytes() if paths.hub_summaries_pb.exists() else b""
+        new_pb = upsert_agyhub_summaries(old_pb, hub_updates)
+        _atomic_write_bytes(paths.hub_summaries_pb, new_pb)
+
+    return {
+        "moved_ids": target_ids,
+        "target_project": target.to_dict(),
+        "snapshot_id": snapshot["snapshot_id"],
+    }
+
+
+def _copy_sqlite_clean(src_db: Path, dst_db: Path) -> None:
+    """Create a clean, self-contained SQLite copy with WAL merged via backup API."""
+    src_con = sqlite3.connect(f"file:{src_db.as_posix()}?mode=ro", uri=True)
+    dst_con = sqlite3.connect(str(dst_db))
+    try:
+        src_con.backup(dst_con)
+    finally:
+        dst_con.close()
+        src_con.close()
+
+
+def export_bundle(
+    paths: AntigravityPaths,
+    conversation_ids: list[str],
+    output_zip: Path,
+    *,
+    include_children: bool = True,
+    device_name: str | None = None,
+    skip_process_check: bool = False,
+) -> dict[str, Any]:
+    """Export selected conversations into a self-contained .agysync.zip archive."""
+    if not conversation_ids:
+        raise StoreError("请至少选择一条要导出的对话。")
+
+    assert_antigravity_closed(skip_process_check=skip_process_check)
+    validate_summaries_schema(paths)
+
+    target_ids = expand_with_children(paths, conversation_ids, include_children=include_children)
+    projects = {p.id: p for p in list_projects(paths)}
+
+    con = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        summary_cols = [r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()]
+        fts_cols = [r[1] for r in con.execute("PRAGMA table_info(conversations_fts)").fetchall()]
+
+        manifest_convs: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="agysync_exp_") as tmpdir:
+            tmp_root = Path(tmpdir)
+            output_zip.parent.mkdir(parents=True, exist_ok=True)
+            tmp_zip = output_zip.with_name(f".{output_zip.name}.{uuid.uuid4().hex[:8]}.tmp")
+
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                for cid in target_ids:
+                    cdb = paths.conversation_db(cid)
+                    validate_conversation_db_schema(cdb)
+
+                    srow = con.execute(
+                        "SELECT * FROM conversation_summaries WHERE conversation_id = ?",
+                        (cid,),
+                    ).fetchone()
+                    if not srow:
+                        raise StoreError(f"conversation_summaries.db 缺少对话 {cid}")
+
+                    sdict = {c: _encode_cell(srow[c]) for c in summary_cols}
+                    fts_rows = [
+                        {c: _encode_cell(fr[c]) for c in fts_cols}
+                        for fr in con.execute(
+                            "SELECT * FROM conversations_fts WHERE conversation_id = ?",
+                            (cid,),
+                        ).fetchall()
+                    ]
+                    parent_rows = [
+                        {"conversation_id": pr[0], "parent_id": pr[1]}
+                        for pr in con.execute(
+                            "SELECT conversation_id, parent_id FROM conversation_parents WHERE conversation_id = ?",
+                            (cid,),
+                        ).fetchall()
+                    ]
+
+                    # Clean SQLite backup for this conversation
+                    clean_db = tmp_root / f"{cid}.db"
+                    _copy_sqlite_clean(cdb, clean_db)
+                    db_sha = _sha256_file(clean_db)
+                    zf.write(clean_db, arcname=f"conversations/{cid}.db")
+
+                    # Annotation
+                    afile = paths.annotation_file(cid)
+                    has_ann = afile.exists()
+                    if has_ann:
+                        zf.write(afile, arcname=f"annotations/{cid}.pbtxt")
+
+                    # Brain directory
+                    bdir = paths.brain_conv_dir(cid)
+                    brain_count = 0
+                    if bdir.exists():
+                        for root, _, files in os.walk(bdir):
+                            for fname in files:
+                                full = Path(root) / fname
+                                rel = full.relative_to(bdir).as_posix()
+                                zf.write(full, arcname=f"brain/{cid}/{rel}")
+                                brain_count += 1
+
+                    # Resolve source workspace info
+                    try:
+                        uris = json.loads(srow["workspace_uris"] or "[]")
+                    except Exception:
+                        uris = []
+                    src_proj = projects.get(srow["project_id"] or "")
+                    src_uri = uris[0] if uris else (src_proj.folder_uri if src_proj else "")
+                    src_local_path = ""
+                    src_path_key = ""
+                    if src_uri:
+                        try:
+                            src_local_path = uri_to_windows_path(src_uri)
+                            src_path_key = normalize_windows_path_key(src_local_path)
+                        except ValueError:
+                            src_local_path = src_uri
+
+                    flags = _parse_annotation_flags(afile)
+                    manifest_convs.append(
+                        {
+                            "conversation_id": cid,
+                            "title": flags["custom_title"] or srow["title"] or srow["preview"] or "(无标题对话)",
+                            "step_count": int(srow["step_count"] or 0),
+                            "last_modified_time": str(srow["last_modified_time"] or ""),
+                            "db_sha256": db_sha,
+                            "source_project_id": srow["project_id"] or "",
+                            "source_project_name": src_proj.name if src_proj else folder_basename(src_local_path),
+                            "source_folder_uri": src_uri,
+                            "source_local_path": src_local_path,
+                            "source_path_key": src_path_key,
+                            "has_annotation": has_ann,
+                            "brain_file_count": brain_count,
+                            "summary_row": sdict,
+                            "fts_rows": fts_rows,
+                            "parent_rows": parent_rows,
+                        }
+                    )
+
+                manifest = {
+                    "format_version": BUNDLE_FORMAT_VERSION,
+                    "exported_at": datetime.now(timezone.utc).isoformat(),
+                    "source_device": device_name or socket.gethostname(),
+                    "conversations": manifest_convs,
+                }
+                zf.writestr(
+                    "manifest.json",
+                    json.dumps(manifest, ensure_ascii=False, indent=2),
+                )
+
+            os.replace(tmp_zip, output_zip)
+    finally:
+        con.close()
+
+    return {
+        "output_path": str(output_zip),
+        "size_bytes": output_zip.stat().st_size,
+        "conversation_ids": target_ids,
+        "count": len(target_ids),
+    }
+
+
+def _validate_zip_safety(zf: zipfile.ZipFile) -> None:
+    for info in zf.infolist():
+        name = info.filename
+        if name.startswith("/") or name.startswith("\\") or ".." in Path(name).parts:
+            raise StoreError(f"压缩包包含非法路径: {name}")
+
+
+def inspect_bundle(paths: AntigravityPaths, bundle_path: Path) -> dict[str, Any]:
+    """Read manifest from an .agysync.zip bundle and preview target project mapping."""
+    if not bundle_path.exists():
+        raise StoreError(f"导入包不存在: {bundle_path}")
+
+    local_projects = list_projects(paths)
+    by_path_key = {p.path_key: p for p in local_projects}
+    local_convs = {c["conversation_id"]: c for c in list_conversations(paths, include_hashes=True)}
+
+    with zipfile.ZipFile(bundle_path, "r") as zf:
+        _validate_zip_safety(zf)
+        if "manifest.json" not in zf.namelist():
+            raise StoreError("无效的 .agysync.zip 文件：缺少 manifest.json")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+
+    if manifest.get("format_version") != BUNDLE_FORMAT_VERSION:
+        raise StoreError(f"不支持的导出包版本: {manifest.get('format_version')}")
+
+    items: list[dict[str, Any]] = []
+    for entry in manifest.get("conversations", []):
+        cid = entry["conversation_id"]
+        matched_proj = by_path_key.get(entry.get("source_path_key", ""))
+        local_existing = local_convs.get(cid)
+        diff_status = _classify_pair(local_existing, entry)
+        items.append(
+            {
+                "conversation_id": cid,
+                "title": entry.get("title", ""),
+                "step_count": entry.get("step_count", 0),
+                "last_modified_time": entry.get("last_modified_time", ""),
+                "source_local_path": entry.get("source_local_path", ""),
+                "source_project_name": entry.get("source_project_name", ""),
+                "matched_local_project": matched_proj.to_dict() if matched_proj else None,
+                "path_exists_locally": bool(
+                    entry.get("source_local_path") and Path(entry["source_local_path"]).exists()
+                ),
+                "diff_status": diff_status,
+                "local_step_count": local_existing["step_count"] if local_existing else None,
+                "local_last_modified_time": local_existing["last_modified_time"] if local_existing else None,
+            }
+        )
+
+    return {
+        "format_version": manifest["format_version"],
+        "exported_at": manifest.get("exported_at", ""),
+        "source_device": manifest.get("source_device", ""),
+        "conversations": items,
+    }
+
+
+def import_bundle(
+    paths: AntigravityPaths,
+    bundle_path: Path,
+    *,
+    selected_ids: list[str] | None = None,
+    project_overrides: dict[str, str] | None = None,
+    auto_create_projects: bool = True,
+    skip_process_check: bool = False,
+) -> dict[str, Any]:
+    """Import conversations from an .agysync.zip bundle, auto-remapping project_id per workspace path."""
+    assert_antigravity_closed(skip_process_check=skip_process_check)
+    validate_summaries_schema(paths)
+
+    if not bundle_path.exists():
+        raise StoreError(f"导入包不存在: {bundle_path}")
+
+    overrides = project_overrides or {}
+
+    with zipfile.ZipFile(bundle_path, "r") as zf:
+        _validate_zip_safety(zf)
+        if "manifest.json" not in zf.namelist():
+            raise StoreError("无效的 .agysync.zip 文件：缺少 manifest.json")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        if manifest.get("format_version") != BUNDLE_FORMAT_VERSION:
+            raise StoreError(f"不支持的导出包版本: {manifest.get('format_version')}")
+
+        all_entries = manifest.get("conversations", [])
+        if selected_ids is not None:
+            wanted = set(selected_ids)
+            entries = [e for e in all_entries if e["conversation_id"] in wanted]
+        else:
+            entries = list(all_entries)
+
+        if not entries:
+            raise StoreError("没有选中任何可导入的对话。")
+
+        # Resolve target projects for every selected conversation before writing anything
+        local_projects = list_projects(paths)
+        by_id = {p.id: p for p in local_projects}
+        by_path_key = {p.path_key: p for p in local_projects}
+
+        resolved_targets: dict[str, ProjectInfo] = {}
+        pending_creations: dict[str, tuple[str, str]] = {}  # path_key -> (local_path, project_name)
+        unmapped: list[str] = []
+
+        for entry in entries:
+            cid = entry["conversation_id"]
+            if cid in overrides and overrides[cid]:
+                override_proj = by_id.get(overrides[cid])
+                if not override_proj:
+                    raise StoreError(f"对话 {cid} 指定的目标项目不存在: {overrides[cid]}")
+                resolved_targets[cid] = override_proj
+                continue
+
+            pkey = entry.get("source_path_key") or ""
+            if pkey and pkey in by_path_key:
+                resolved_targets[cid] = by_path_key[pkey]
+                continue
+
+            src_path = entry.get("source_local_path") or ""
+            if auto_create_projects and src_path:
+                pending_creations[pkey] = (
+                    src_path,
+                    entry.get("source_project_name") or folder_basename(src_path),
+                )
+            else:
+                unmapped.append(f"{entry.get('title', cid)} ({src_path or '未知路径'})")
+
+        if unmapped:
+            raise StoreError(
+                "以下对话在本机找不到对应工作区，请先映射目标工作区或启用自动注册项目：\n"
+                + "\n".join(f"- {u}" for u in unmapped)
+            )
+
+        # Pre-calculate new project files if any so snapshot records them as non-existent (for clean rollback)
+        created_projects: list[dict[str, Any]] = []
+        created_proj_files: list[Path] = []
+        # Create new projects AFTER taking snapshot? We can create them after snapshot and still list them,
+        # OR create snapshot first, then register projects and append to snapshot meta!
+        # Even cleaner: register projects after snapshot and record in meta, OR pass pre-generated IDs!
+        # Let's pre-allocate snapshot first, then append created project files to snapshot meta!
+        conv_ids = [e["conversation_id"] for e in entries]
+        snapshot = create_snapshot(
+            paths,
+            action=f"import_{len(conv_ids)}_convs",
+            conversation_ids=conv_ids,
+            include_brain=True,
+        )
+
+        # Now register any missing projects
+        for pkey, (src_path, src_name) in pending_creations.items():
+            proj_info, proj_file = register_project(paths, src_path, name=src_name)
+            by_path_key[proj_info.path_key] = proj_info
+            created_projects.append(proj_info.to_dict())
+            created_proj_files.append(proj_file)
+
+        if created_proj_files:
+            meta_file = paths.backup_root / snapshot["snapshot_id"] / "meta.json"
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            for pf in created_proj_files:
+                meta["entries"].append(
+                    {
+                        "original_path": str(pf),
+                        "existed": False,
+                        "is_dir": False,
+                        "backup_rel": "",
+                    }
+                )
+            meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        for entry in entries:
+            cid = entry["conversation_id"]
+            if cid not in resolved_targets:
+                resolved_targets[cid] = by_path_key[entry["source_path_key"]]
+
+        # Extract and rewrite each conversation
+        hub_updates: dict[str, bytes] = {}
+        remapped_report: list[dict[str, str]] = []
+
+        with tempfile.TemporaryDirectory(prefix="agysync_imp_") as tmpdir:
+            tmp_root = Path(tmpdir)
+            con = sqlite3.connect(str(paths.summaries_db))
+            try:
+                local_sum_cols = [
+                    r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+                ]
+                local_fts_cols = [
+                    r[1] for r in con.execute("PRAGMA table_info(conversations_fts)").fetchall()
+                ]
+
+                with con:
+                    for entry in entries:
+                        cid = entry["conversation_id"]
+                        target = resolved_targets[cid]
+                        uri_plain, uri_encoded = windows_path_to_uris(target.local_path)
+
+                        # 1. Conversation DB
+                        db_member = f"conversations/{cid}.db"
+                        if db_member not in zf.namelist():
+                            raise StoreError(f"导入包缺少文件: {db_member}")
+                        tmp_db = tmp_root / f"{cid}.db"
+                        tmp_db.write_bytes(zf.read(db_member))
+                        _rewrite_single_conv_db(tmp_db, uri_plain, uri_encoded, target.id)
+
+                        dst_db = paths.conversation_db(cid)
+                        dst_db.parent.mkdir(parents=True, exist_ok=True)
+                        _remove_wal_sidecars(dst_db)
+                        shutil.copy2(tmp_db, dst_db)
+
+                        # 2. Annotation
+                        ann_member = f"annotations/{cid}.pbtxt"
+                        if ann_member in zf.namelist():
+                            _atomic_write_bytes(paths.annotation_file(cid), zf.read(ann_member))
+
+                        # 3. Brain directory
+                        brain_prefix = f"brain/{cid}/"
+                        brain_members = [
+                            m for m in zf.namelist() if m.startswith(brain_prefix) and not m.endswith("/")
+                        ]
+                        dst_brain = paths.brain_conv_dir(cid)
+                        if brain_members:
+                            tmp_brain = tmp_root / f"brain_{cid}"
+                            tmp_brain.mkdir(parents=True, exist_ok=True)
+                            for m in brain_members:
+                                rel = m[len(brain_prefix) :]
+                                out_file = tmp_brain / rel
+                                out_file.parent.mkdir(parents=True, exist_ok=True)
+                                out_file.write_bytes(zf.read(m))
+                            if dst_brain.exists():
+                                shutil.rmtree(dst_brain)
+                            dst_brain.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copytree(tmp_brain, dst_brain)
+
+                        # 4. conversation_summaries row
+                        srow = {k: _decode_cell(v) for k, v in entry["summary_row"].items()}
+                        srow["workspace_uris"] = json.dumps([uri_encoded])
+                        srow["project_id"] = target.id
+                        if srow.get("raw_summary"):
+                            new_raw = rewrite_raw_summary(
+                                srow["raw_summary"],
+                                uri_plain,
+                                uri_encoded,
+                                target.id,
+                                strict_fingerprint=True,
+                            )
+                            srow["raw_summary"] = new_raw
+                            hub_updates[cid] = new_raw
+
+                        insert_cols = [c for c in local_sum_cols if c in srow]
+                        col_sql = ", ".join(f'"{c}"' for c in insert_cols)
+                        ph_sql = ", ".join("?" for _ in insert_cols)
+                        con.execute(
+                            f"INSERT OR REPLACE INTO conversation_summaries ({col_sql}) VALUES ({ph_sql})",
+                            [srow[c] for c in insert_cols],
+                        )
+
+                        # 5. conversations_fts rows
+                        con.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (cid,))
+                        fts_entries = entry.get("fts_rows") or []
+                        if fts_entries:
+                            f_col_sql = ", ".join(f'"{c}"' for c in local_fts_cols)
+                            f_ph_sql = ", ".join("?" for _ in local_fts_cols)
+                            for fraw in fts_entries:
+                                fd = {k: _decode_cell(v) for k, v in fraw.items()}
+                                if int(fd.get("chunk_index", 0)) == -1:
+                                    fd["workspace"] = target.folder_name
+                                    fd["project"] = target.name
+                                con.execute(
+                                    f"INSERT INTO conversations_fts ({f_col_sql}) VALUES ({f_ph_sql})",
+                                    [fd.get(c, "") for c in local_fts_cols],
+                                )
+
+                        # 6. conversation_parents
+                        for pr in entry.get("parent_rows") or []:
+                            con.execute(
+                                "INSERT OR REPLACE INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
+                                (pr["conversation_id"], pr["parent_id"]),
+                            )
+
+                        remapped_report.append(
+                            {
+                                "conversation_id": cid,
+                                "title": entry.get("title", ""),
+                                "source_project_id": entry.get("source_project_id", ""),
+                                "target_project_id": target.id,
+                                "target_project_name": target.name,
+                                "target_local_path": target.local_path,
+                            }
+                        )
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                con.close()
+
+        # 7. agyhub_summaries_proto.pb
+        if hub_updates:
+            old_pb = paths.hub_summaries_pb.read_bytes() if paths.hub_summaries_pb.exists() else b""
+            new_pb = upsert_agyhub_summaries(old_pb, hub_updates)
+            _atomic_write_bytes(paths.hub_summaries_pb, new_pb)
+
+    return {
+        "imported_ids": conv_ids,
+        "count": len(conv_ids),
+        "created_projects": created_projects,
+        "remapped": remapped_report,
+        "snapshot_id": snapshot["snapshot_id"],
+    }
+
+
+def _classify_pair(local_item: dict[str, Any] | None, remote_item: dict[str, Any] | None) -> str:
+    if local_item and not remote_item:
+        return "only_local"
+    if remote_item and not local_item:
+        return "only_remote"
+    assert local_item and remote_item
+
+    l_hash = local_item.get("db_sha256") or ""
+    r_hash = remote_item.get("db_sha256") or ""
+    if l_hash and r_hash and l_hash == r_hash:
+        return "synced"
+
+    l_steps = int(local_item.get("step_count") or 0)
+    r_steps = int(remote_item.get("step_count") or 0)
+    l_time = str(local_item.get("last_modified_time") or "")
+    r_time = str(remote_item.get("last_modified_time") or "")
+
+    if l_steps == r_steps and l_time == r_time and l_time:
+        return "synced"
+    if l_steps >= r_steps and l_time > r_time:
+        return "local_newer"
+    if r_steps >= l_steps and r_time > l_time:
+        return "remote_newer"
+    return "conflict"
+
+
+def compare_catalogs(
+    local_convs: list[dict[str, Any]],
+    remote_convs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Produce a unified diff table between local and remote conversation catalogs."""
+    l_map = {c["conversation_id"]: c for c in local_convs}
+    r_map = {c["conversation_id"]: c for c in remote_convs}
+    all_ids = set(l_map.keys()) | set(r_map.keys())
+
+    rows: list[dict[str, Any]] = []
+    for cid in all_ids:
+        l_item = l_map.get(cid)
+        r_item = r_map.get(cid)
+        status = _classify_pair(l_item, r_item)
+        primary = l_item or r_item
+        assert primary is not None
+        sort_time = max(
+            str((l_item or {}).get("last_modified_time") or ""),
+            str((r_item or {}).get("last_modified_time") or ""),
+        )
+        rows.append(
+            {
+                "conversation_id": cid,
+                "title": (r_item or l_item)["title"] if status == "remote_newer" else primary["title"],
+                "status": status,
+                "local_path": (l_item or r_item).get("local_path", ""),
+                "project_name": (l_item or r_item).get("project_name", ""),
+                "sort_time": sort_time,
+                "local": l_item,
+                "remote": r_item,
+            }
+        )
+    rows.sort(key=lambda x: x["sort_time"], reverse=True)
+    return rows

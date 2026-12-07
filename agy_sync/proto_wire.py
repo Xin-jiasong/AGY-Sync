@@ -1,0 +1,338 @@
+"""Lossless wire-format Protobuf parser and targeted field editor.
+
+Preserves all unknown fields byte-for-byte while cleanly rewriting length-delimited
+workspace URI and project_id fields with recalculated varint length prefixes.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Iterable
+
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+class ProtoWireError(ValueError):
+    """Raised when a protobuf binary blob fails structural or schema validation."""
+
+
+@dataclass
+class WireField:
+    field_number: int
+    wire_type: int
+    raw_tag: bytes
+    payload: bytes  # For wire_type 2, this is the unprefixed value bytes; otherwise raw wire bytes
+
+
+def encode_varint(value: int) -> bytes:
+    if value < 0:
+        raise ProtoWireError(f"Negative varint not supported: {value}")
+    out = bytearray()
+    while True:
+        b = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def decode_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 70:
+            raise ProtoWireError("Varint overflow")
+    raise ProtoWireError("Unexpected EOF while reading varint")
+
+
+def make_tag(field_number: int, wire_type: int) -> bytes:
+    return encode_varint((field_number << 3) | wire_type)
+
+
+def decode_fields(buf: bytes) -> list[WireField]:
+    """Decode a protobuf message into a flat list of lossless WireField items."""
+    fields: list[WireField] = []
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag_start = pos
+        tag, pos = decode_varint(buf, pos)
+        raw_tag = buf[tag_start:pos]
+        field_number = tag >> 3
+        wire_type = tag & 0x07
+        if field_number == 0:
+            raise ProtoWireError("Invalid protobuf field number 0")
+
+        if wire_type == 0:  # varint
+            val_start = pos
+            _, pos = decode_varint(buf, pos)
+            payload = buf[val_start:pos]
+        elif wire_type == 1:  # 64-bit
+            if pos + 8 > n:
+                raise ProtoWireError("Truncated 64-bit field")
+            payload = buf[pos : pos + 8]
+            pos += 8
+        elif wire_type == 2:  # length-delimited
+            length, pos = decode_varint(buf, pos)
+            if pos + length > n:
+                raise ProtoWireError(
+                    f"Truncated length-delimited field {field_number}: need {length}, have {n - pos}"
+                )
+            payload = buf[pos : pos + length]
+            pos += length
+        elif wire_type == 5:  # 32-bit
+            if pos + 4 > n:
+                raise ProtoWireError("Truncated 32-bit field")
+            payload = buf[pos : pos + 4]
+            pos += 4
+        else:
+            raise ProtoWireError(f"Unsupported protobuf wire type {wire_type} at field {field_number}")
+
+        fields.append(WireField(field_number, wire_type, raw_tag, payload))
+    return fields
+
+
+def encode_fields(fields: Iterable[WireField]) -> bytes:
+    """Re-encode WireField list back to protobuf binary bytes."""
+    out = bytearray()
+    for f in fields:
+        out.extend(f.raw_tag)
+        if f.wire_type == 2:
+            out.extend(encode_varint(len(f.payload)))
+        out.extend(f.payload)
+    return bytes(out)
+
+
+def _decode_utf8(payload: bytes, context: str) -> str:
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProtoWireError(f"Expected UTF-8 string in {context}") from exc
+
+
+def _make_string_field(field_number: int, text: str) -> WireField:
+    return WireField(field_number, 2, make_tag(field_number, 2), text.encode("utf-8"))
+
+
+def _make_msg_field(field_number: int, subfields: list[WireField]) -> WireField:
+    return WireField(field_number, 2, make_tag(field_number, 2), encode_fields(subfields))
+
+
+def _rewrite_workspace_submessage(payload: bytes, uri_plain: str, context: str) -> bytes:
+    """Rewrite a workspace submessage (field 1 = uri_plain, field 3 = git root cleared)."""
+    sub = decode_fields(payload)
+    found_uri = False
+    new_sub: list[WireField] = []
+    for f in sub:
+        if f.field_number == 1:
+            if f.wire_type != 2:
+                raise ProtoWireError(f"{context}.field1 expected wire_type 2, got {f.wire_type}")
+            old = _decode_utf8(f.payload, f"{context}.field1")
+            if old and not old.startswith("file://"):
+                raise ProtoWireError(f"{context}.field1 does not look like a file URI: {old!r}")
+            new_sub.append(WireField(1, 2, f.raw_tag, uri_plain.encode("utf-8")))
+            found_uri = True
+        elif f.field_number == 3 and f.wire_type == 2:
+            # Clear stale git/repo root URI from old workspace
+            new_sub.append(WireField(3, 2, f.raw_tag, b""))
+        else:
+            new_sub.append(f)
+    if not found_uri:
+        new_sub.insert(0, _make_string_field(1, uri_plain))
+    return encode_fields(new_sub)
+
+
+def rewrite_trajectory_metadata(
+    blob: bytes,
+    uri_plain: str,
+    uri_encoded: str,
+    project_id: str,
+    *,
+    strict_fingerprint: bool = True,
+) -> bytes:
+    """Rewrite workspace URIs and project_id inside trajectory_metadata_blob.data or raw_summary.field17.
+
+    Target fields verified on Antigravity 2.0:
+      - field 1 (msg): workspace info -> subfield 1 = uri_plain, subfield 3 = ''
+      - field 7 (str): primary workspace URI (URL-encoded colon) -> uri_encoded
+      - field 18 (str): project_id UUID -> project_id
+    """
+    fields = decode_fields(blob)
+    new_fields: list[WireField] = []
+    saw_f1 = False
+    saw_f7 = False
+    saw_f18 = False
+
+    for f in fields:
+        if f.field_number == 1:
+            if f.wire_type != 2:
+                raise ProtoWireError(f"trajectory_metadata.field1 expected wire_type 2, got {f.wire_type}")
+            if not saw_f1:
+                updated = _rewrite_workspace_submessage(f.payload, uri_plain, "trajectory_metadata.field1")
+                new_fields.append(WireField(1, 2, f.raw_tag, updated))
+                saw_f1 = True
+            # Drop extra repeated workspace entries when moving to a single target workspace
+        elif f.field_number == 7:
+            if f.wire_type != 2:
+                raise ProtoWireError(f"trajectory_metadata.field7 expected wire_type 2, got {f.wire_type}")
+            old = _decode_utf8(f.payload, "trajectory_metadata.field7")
+            if strict_fingerprint and old and not old.startswith("file://"):
+                raise ProtoWireError(f"trajectory_metadata.field7 unexpected value: {old!r}")
+            if not saw_f7:
+                new_fields.append(WireField(7, 2, f.raw_tag, uri_encoded.encode("utf-8")))
+                saw_f7 = True
+        elif f.field_number == 18:
+            if f.wire_type != 2:
+                raise ProtoWireError(f"trajectory_metadata.field18 expected wire_type 2, got {f.wire_type}")
+            old = _decode_utf8(f.payload, "trajectory_metadata.field18")
+            if strict_fingerprint and old and not _UUID_RE.match(old):
+                raise ProtoWireError(f"trajectory_metadata.field18 unexpected non-UUID value: {old!r}")
+            new_fields.append(WireField(18, 2, f.raw_tag, project_id.encode("utf-8")))
+            saw_f18 = True
+        else:
+            new_fields.append(f)
+
+    if strict_fingerprint and not (saw_f1 or saw_f7):
+        raise ProtoWireError(
+            "Schema fingerprint mismatch: trajectory_metadata_blob has neither field 1 nor field 7"
+        )
+
+    if not saw_f1:
+        new_fields.insert(0, _make_msg_field(1, [_make_string_field(1, uri_plain), _make_string_field(3, "")]))
+    if not saw_f7:
+        new_fields.append(_make_string_field(7, uri_encoded))
+    if not saw_f18:
+        new_fields.append(_make_string_field(18, project_id))
+
+    return encode_fields(new_fields)
+
+
+def rewrite_raw_summary(
+    blob: bytes,
+    uri_plain: str,
+    uri_encoded: str,
+    project_id: str,
+    *,
+    strict_fingerprint: bool = True,
+) -> bytes:
+    """Rewrite workspace URIs and project_id inside conversation_summaries.raw_summary.
+
+    Target fields verified on Antigravity 2.0:
+      - field 9 (msg): workspace info -> subfield 1 = uri_plain, subfield 3 = ''
+      - field 17 (msg): embedded trajectory metadata -> rewritten via rewrite_trajectory_metadata
+    """
+    fields = decode_fields(blob)
+    new_fields: list[WireField] = []
+    saw_f9 = False
+    saw_f17 = False
+
+    for f in fields:
+        if f.field_number == 9:
+            if f.wire_type != 2:
+                raise ProtoWireError(f"raw_summary.field9 expected wire_type 2, got {f.wire_type}")
+            if not saw_f9:
+                updated = _rewrite_workspace_submessage(f.payload, uri_plain, "raw_summary.field9")
+                new_fields.append(WireField(9, 2, f.raw_tag, updated))
+                saw_f9 = True
+        elif f.field_number == 17:
+            if f.wire_type != 2:
+                raise ProtoWireError(f"raw_summary.field17 expected wire_type 2, got {f.wire_type}")
+            updated = rewrite_trajectory_metadata(
+                f.payload,
+                uri_plain,
+                uri_encoded,
+                project_id,
+                strict_fingerprint=strict_fingerprint,
+            )
+            new_fields.append(WireField(17, 2, f.raw_tag, updated))
+            saw_f17 = True
+        else:
+            new_fields.append(f)
+
+    if strict_fingerprint and not saw_f17:
+        raise ProtoWireError("Schema fingerprint mismatch: raw_summary missing field 17")
+
+    if not saw_f9:
+        new_fields.append(_make_msg_field(9, [_make_string_field(1, uri_plain), _make_string_field(3, "")]))
+
+    return encode_fields(new_fields)
+
+
+def extract_trajectory_workspace_info(blob: bytes) -> dict[str, str]:
+    """Read-only inspector for trajectory_metadata_blob to validate fingerprint."""
+    info = {"uri_plain": "", "uri_encoded": "", "project_id": "", "conversation_id": ""}
+    for f in decode_fields(blob):
+        if f.field_number == 1 and f.wire_type == 2 and not info["uri_plain"]:
+            for sf in decode_fields(f.payload):
+                if sf.field_number == 1 and sf.wire_type == 2:
+                    info["uri_plain"] = _decode_utf8(sf.payload, "field1.1")
+        elif f.field_number == 6 and f.wire_type == 2:
+            info["conversation_id"] = _decode_utf8(f.payload, "field6")
+        elif f.field_number == 7 and f.wire_type == 2:
+            info["uri_encoded"] = _decode_utf8(f.payload, "field7")
+        elif f.field_number == 18 and f.wire_type == 2:
+            info["project_id"] = _decode_utf8(f.payload, "field18")
+    return info
+
+
+def upsert_agyhub_summaries(pb_bytes: bytes, updates: dict[str, bytes]) -> bytes:
+    """Update or append conversation raw_summary entries in agyhub_summaries_proto.pb.
+
+    Top-level structure: repeated field 1 (map entry):
+      - field 1 (str): conversation_id
+      - field 2 (msg): raw_summary bytes
+    """
+    fields = decode_fields(pb_bytes) if pb_bytes else []
+    remaining = dict(updates)
+    new_fields: list[WireField] = []
+
+    for f in fields:
+        if f.field_number == 1 and f.wire_type == 2:
+            entry_fields = decode_fields(f.payload)
+            entry_conv_id = ""
+            for ef in entry_fields:
+                if ef.field_number == 1 and ef.wire_type == 2:
+                    entry_conv_id = _decode_utf8(ef.payload, "agyhub.entry.field1")
+                    break
+            if entry_conv_id and entry_conv_id in remaining:
+                new_summary = remaining.pop(entry_conv_id)
+                updated_entry: list[WireField] = []
+                replaced = False
+                for ef in entry_fields:
+                    if ef.field_number == 2 and ef.wire_type == 2:
+                        updated_entry.append(WireField(2, 2, ef.raw_tag, new_summary))
+                        replaced = True
+                    else:
+                        updated_entry.append(ef)
+                if not replaced:
+                    updated_entry.append(WireField(2, 2, make_tag(2, 2), new_summary))
+                new_fields.append(WireField(1, 2, f.raw_tag, encode_fields(updated_entry)))
+            else:
+                new_fields.append(f)
+        else:
+            new_fields.append(f)
+
+    # Append newly imported conversations
+    for conv_id, raw_summary in remaining.items():
+        entry_payload = encode_fields(
+            [
+                _make_string_field(1, conv_id),
+                WireField(2, 2, make_tag(2, 2), raw_summary),
+            ]
+        )
+        new_fields.append(WireField(1, 2, make_tag(1, 2), entry_payload))
+
+    return encode_fields(new_fields)

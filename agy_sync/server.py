@@ -1,0 +1,582 @@
+"""Unified ThreadingHTTPServer serving the local Web UI (/api/*) and LAN peer sync (/lan/*)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import socket
+import sys
+import tempfile
+import threading
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from . import __version__
+from .lan_sync import (
+    DEFAULT_DISCOVERY_PORT,
+    DEFAULT_HTTP_PORT,
+    LanClient,
+    LanDiscovery,
+    LanSyncError,
+    PinAuthManager,
+    get_local_ipv4_addresses,
+)
+from .paths import AntigravityPaths
+from .proto_wire import ProtoWireError
+from .safety import (
+    SafetyError,
+    detect_running_antigravity_processes,
+    list_snapshots,
+    restore_snapshot,
+    validate_summaries_schema,
+)
+from .store import (
+    StoreError,
+    compare_catalogs,
+    export_bundle,
+    import_bundle,
+    inspect_bundle,
+    list_conversations,
+    list_projects,
+    move_conversations,
+    register_project,
+)
+
+
+STATIC_DIR = (
+    Path(getattr(sys, "_MEIPASS")) / "agy_sync" / "static"
+    if hasattr(sys, "_MEIPASS")
+    else Path(__file__).parent / "static"
+)
+
+
+class AgySyncApp:
+    """Application container shared across HTTP handler threads."""
+
+    def __init__(
+        self,
+        paths: AntigravityPaths | None = None,
+        *,
+        http_port: int = DEFAULT_HTTP_PORT,
+        discovery_port: int = DEFAULT_DISCOVERY_PORT,
+        initial_pin: str | None = None,
+        enable_discovery: bool = True,
+        device_name: str | None = None,
+        skip_process_check: bool = False,
+    ) -> None:
+        self.paths = paths or AntigravityPaths.default()
+        self.http_port = http_port
+        self.discovery_port = discovery_port
+        self.device_id = str(uuid.uuid4())
+        self.device_name = device_name or socket.gethostname()
+        self.skip_process_check = skip_process_check
+        self.pin_auth = PinAuthManager(initial_pin=initial_pin)
+        self.enable_discovery = enable_discovery
+        self.discovery = (
+            LanDiscovery(self.device_id, self.device_name, self.http_port, self.discovery_port)
+            if enable_discovery
+            else None
+        )
+        self._write_lock = threading.Lock()
+        self._temp_dir = Path(tempfile.mkdtemp(prefix="agysync_uploads_"))
+        self._uploads: dict[str, Path] = {}
+        self._peer_tokens: dict[str, str] = {}  # "host:port" -> token
+
+    def start_background(self) -> None:
+        if self.discovery:
+            self.discovery.start()
+
+    def stop_background(self) -> None:
+        if self.discovery:
+            self.discovery.stop()
+
+    def get_antigravity_status(self) -> dict[str, Any]:
+        running = [] if self.skip_process_check else detect_running_antigravity_processes()
+        schema_ok = True
+        schema_error = ""
+        try:
+            validate_summaries_schema(self.paths)
+        except Exception as exc:
+            schema_ok = False
+            schema_error = str(exc)
+        return {
+            "antigravity_running": bool(running),
+            "running_processes": [{"name": p.name, "pid": p.pid} for p in running],
+            "schema_ok": schema_ok,
+            "schema_error": schema_error,
+        }
+
+    def save_uploaded_bundle(self, data: bytes) -> tuple[str, Path]:
+        upload_id = uuid.uuid4().hex
+        p = self._temp_dir / f"{upload_id}.agysync.zip"
+        p.write_bytes(data)
+        self._uploads[upload_id] = p
+        return upload_id, p
+
+    def get_uploaded_bundle(self, upload_id: str) -> Path:
+        p = self._uploads.get(upload_id)
+        if not p or not p.exists():
+            raise StoreError("临时上传文件已过期或不存在，请重新选择文件。")
+        return p
+
+
+def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
+    class AgySyncHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Keep terminal output clean
+            return
+
+        def _is_loopback(self) -> bool:
+            ip = self.client_address[0]
+            return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+        def _read_body(self) -> bytes:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return b""
+            return self.rfile.read(length)
+
+        def _read_json(self) -> dict[str, Any]:
+            raw = self._read_body()
+            if not raw:
+                return {}
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise StoreError(f"无效的 JSON 请求体: {exc}") from exc
+
+        def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_bytes(
+            self,
+            data: bytes,
+            content_type: str,
+            *,
+            status: int = HTTPStatus.OK,
+            download_filename: str | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if download_filename:
+                self.send_header(
+                    "Content-Disposition", f'attachment; filename="{download_filename}"'
+                )
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _require_loopback(self) -> bool:
+            if not self._is_loopback():
+                self._send_json(
+                    {"error": "本地管理界面仅允许本机 (127.0.0.1) 访问。"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return False
+            return True
+
+        def _require_lan_token(self) -> bool:
+            token = self.headers.get("X-AGY-Token")
+            if not app.pin_auth.verify_token(token):
+                self._send_json(
+                    {"error": "未授权：请先使用正确的 6 位 PIN 码完成配对。"},
+                    status=HTTPStatus.UNAUTHORIZED,
+                )
+                return False
+            return True
+
+        def _handle_error(self, exc: Exception) -> None:
+            if isinstance(exc, SafetyError):
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            elif isinstance(exc, (StoreError, ProtoWireError, ValueError)):
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            elif isinstance(exc, LanSyncError):
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
+            else:
+                self._send_json(
+                    {"error": f"内部错误: {type(exc).__name__}: {exc}"},
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                # ---- LAN peer endpoints ----
+                if path == "/lan/ping":
+                    st = app.get_antigravity_status()
+                    self._send_json(
+                        {
+                            "app": "agy-sync",
+                            "version": __version__,
+                            "device_id": app.device_id,
+                            "device_name": app.device_name,
+                            "http_port": app.http_port,
+                            "antigravity_running": st["antigravity_running"],
+                            "schema_ok": st["schema_ok"],
+                        }
+                    )
+                    return
+
+                if path == "/lan/catalog":
+                    if not self._require_lan_token():
+                        return
+                    st = app.get_antigravity_status()
+                    self._send_json(
+                        {
+                            "device_id": app.device_id,
+                            "device_name": app.device_name,
+                            "antigravity_running": st["antigravity_running"],
+                            "schema_ok": st["schema_ok"],
+                            "projects": [p.to_dict() for p in list_projects(app.paths)],
+                            "conversations": list_conversations(app.paths, include_hashes=True),
+                        }
+                    )
+                    return
+
+                # ---- Local-only UI & API endpoints ----
+                if not self._require_loopback():
+                    return
+
+                if path == "/api/status":
+                    st = app.get_antigravity_status()
+                    self._send_json(
+                        {
+                            "version": __version__,
+                            "device_id": app.device_id,
+                            "device_name": app.device_name,
+                            "http_port": app.http_port,
+                            "lan_ips": get_local_ipv4_addresses(),
+                            "pin": app.pin_auth.pin,
+                            "gemini_root": str(app.paths.gemini_root),
+                            "backup_root": str(app.paths.backup_root),
+                            **st,
+                            "projects": [p.to_dict() for p in list_projects(app.paths)],
+                            "conversations": list_conversations(app.paths, include_hashes=True),
+                            "peers": app.discovery.list_peers() if app.discovery else [],
+                            "snapshots": list_snapshots(app.paths),
+                        }
+                    )
+                    return
+
+                if path == "/api/snapshots":
+                    self._send_json({"snapshots": list_snapshots(app.paths)})
+                    return
+
+                # Static assets
+                rel = "index.html" if path in ("/", "") else path.lstrip("/")
+                if ".." in Path(rel).parts:
+                    self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                static_file = STATIC_DIR / rel
+                if static_file.exists() and static_file.is_file():
+                    ctype, _ = mimetypes.guess_type(str(static_file))
+                    if ctype and ctype.startswith("text/") or ctype in ("application/javascript",):
+                        ctype = f"{ctype}; charset=utf-8"
+                    self._send_bytes(static_file.read_bytes(), ctype or "application/octet-stream")
+                    return
+
+                self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._handle_error(exc)
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                # ---- LAN peer endpoints ----
+                if path == "/lan/pair":
+                    body = self._read_json()
+                    token = app.pin_auth.pair(
+                        str(body.get("pin") or ""),
+                        str(body.get("device_name") or ""),
+                        self.client_address[0],
+                    )
+                    self._send_json(
+                        {
+                            "token": token,
+                            "device_id": app.device_id,
+                            "device_name": app.device_name,
+                        }
+                    )
+                    return
+
+                if path == "/lan/export":
+                    if not self._require_lan_token():
+                        return
+                    body = self._read_json()
+                    conv_ids = body.get("conversation_ids") or []
+                    include_children = bool(body.get("include_children", True))
+                    with tempfile.TemporaryDirectory(prefix="agysync_lan_exp_") as td:
+                        out_zip = Path(td) / "bundle.agysync.zip"
+                        with app._write_lock:
+                            export_bundle(
+                                app.paths,
+                                conv_ids,
+                                out_zip,
+                                include_children=include_children,
+                                device_name=app.device_name,
+                                skip_process_check=app.skip_process_check,
+                            )
+                        data = out_zip.read_bytes()
+                    self._send_bytes(
+                        data, "application/zip", download_filename="bundle.agysync.zip"
+                    )
+                    return
+
+                if path == "/lan/import":
+                    if not self._require_lan_token():
+                        return
+                    raw_zip = self._read_body()
+                    opt_header = self.headers.get("X-AGY-Options", "")
+                    opts: dict[str, Any] = {}
+                    if opt_header:
+                        opts = json.loads(base64.b64decode(opt_header).decode("utf-8"))
+                    with tempfile.TemporaryDirectory(prefix="agysync_lan_imp_") as td:
+                        in_zip = Path(td) / "incoming.agysync.zip"
+                        in_zip.write_bytes(raw_zip)
+                        with app._write_lock:
+                            res = import_bundle(
+                                app.paths,
+                                in_zip,
+                                selected_ids=opts.get("selected_ids"),
+                                project_overrides=opts.get("project_overrides"),
+                                auto_create_projects=bool(opts.get("auto_create_projects", True)),
+                                skip_process_check=app.skip_process_check,
+                            )
+                    self._send_json(res)
+                    return
+
+                # ---- Local-only control API ----
+                if not self._require_loopback():
+                    return
+
+                if path == "/api/pin/rotate":
+                    self._send_json({"pin": app.pin_auth.rotate_pin()})
+                    return
+
+                if path == "/api/projects/register":
+                    body = self._read_json()
+                    local_path = str(body.get("local_path") or "").strip()
+                    name = body.get("name")
+                    if not local_path:
+                        raise StoreError("请提供本地工作区路径。")
+                    with app._write_lock:
+                        proj, _ = register_project(app.paths, local_path, name=name)
+                    self._send_json({"project": proj.to_dict()})
+                    return
+
+                if path == "/api/move":
+                    body = self._read_json()
+                    conv_ids = body.get("conversation_ids") or []
+                    target_project_id = str(body.get("target_project_id") or "")
+                    include_children = bool(body.get("include_children", True))
+                    with app._write_lock:
+                        res = move_conversations(
+                            app.paths,
+                            conv_ids,
+                            target_project_id,
+                            include_children=include_children,
+                            skip_process_check=app.skip_process_check,
+                        )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/export/download":
+                    body = self._read_json()
+                    conv_ids = body.get("conversation_ids") or []
+                    include_children = bool(body.get("include_children", True))
+                    with tempfile.TemporaryDirectory(prefix="agysync_dl_") as td:
+                        out_zip = Path(td) / "export.agysync.zip"
+                        with app._write_lock:
+                            export_bundle(
+                                app.paths,
+                                conv_ids,
+                                out_zip,
+                                include_children=include_children,
+                                device_name=app.device_name,
+                                skip_process_check=app.skip_process_check,
+                            )
+                        data = out_zip.read_bytes()
+                    fname = f"antigravity_export_{len(conv_ids)}convs.agysync.zip"
+                    self._send_bytes(data, "application/zip", download_filename=fname)
+                    return
+
+                if path == "/api/import/inspect":
+                    raw_zip = self._read_body()
+                    if not raw_zip:
+                        raise StoreError("上传的文件为空。")
+                    upload_id, saved = app.save_uploaded_bundle(raw_zip)
+                    info = inspect_bundle(app.paths, saved)
+                    info["upload_id"] = upload_id
+                    self._send_json(info)
+                    return
+
+                if path == "/api/import/apply":
+                    body = self._read_json()
+                    upload_id = str(body.get("upload_id") or "")
+                    saved = app.get_uploaded_bundle(upload_id)
+                    with app._write_lock:
+                        res = import_bundle(
+                            app.paths,
+                            saved,
+                            selected_ids=body.get("selected_ids"),
+                            project_overrides=body.get("project_overrides"),
+                            auto_create_projects=bool(body.get("auto_create_projects", True)),
+                            skip_process_check=app.skip_process_check,
+                        )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/snapshots/rollback":
+                    body = self._read_json()
+                    snap_id = str(body.get("snapshot_id") or "")
+                    with app._write_lock:
+                        res = restore_snapshot(
+                            app.paths,
+                            snap_id,
+                            skip_process_check=app.skip_process_check,
+                        )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lan/connect":
+                    body = self._read_json()
+                    host = str(body.get("host") or "").strip()
+                    port = int(body.get("port") or DEFAULT_HTTP_PORT)
+                    pin = str(body.get("pin") or "").strip()
+                    if not host:
+                        raise StoreError("请输入对端 IP 地址。")
+
+                    client = LanClient(host, port)
+                    key = f"{host}:{port}"
+                    token = app._peer_tokens.get(key)
+                    if pin or not token:
+                        if not pin:
+                            raise LanSyncError("首次连接该设备需要输入对端显示的 6 位 PIN 码。")
+                        pair_res = client.pair(pin, app.device_name)
+                        token = pair_res["token"]
+                        app._peer_tokens[key] = token
+
+                    try:
+                        remote_cat = client.fetch_catalog(token)
+                    except LanSyncError:
+                        # Token might have expired after peer restart; retry with PIN if supplied
+                        if pin:
+                            pair_res = client.pair(pin, app.device_name)
+                            token = pair_res["token"]
+                            app._peer_tokens[key] = token
+                            remote_cat = client.fetch_catalog(token)
+                        else:
+                            app._peer_tokens.pop(key, None)
+                            raise
+
+                    local_convs = list_conversations(app.paths, include_hashes=True)
+                    diff = compare_catalogs(local_convs, remote_cat.get("conversations", []))
+                    self._send_json(
+                        {
+                            "peer": {
+                                "host": host,
+                                "port": port,
+                                "device_id": remote_cat.get("device_id", ""),
+                                "device_name": remote_cat.get("device_name", host),
+                                "antigravity_running": remote_cat.get("antigravity_running", False),
+                                "schema_ok": remote_cat.get("schema_ok", True),
+                                "projects": remote_cat.get("projects", []),
+                            },
+                            "diff": diff,
+                        }
+                    )
+                    return
+
+                if path == "/api/lan/pull":
+                    body = self._read_json()
+                    host = str(body.get("host") or "").strip()
+                    port = int(body.get("port") or DEFAULT_HTTP_PORT)
+                    conv_ids = body.get("conversation_ids") or []
+                    project_overrides = body.get("project_overrides") or {}
+                    auto_create = bool(body.get("auto_create_projects", True))
+                    token = app._peer_tokens.get(f"{host}:{port}")
+                    if not token:
+                        raise LanSyncError("尚未与该设备配对，请先点击连接并输入 6 位 PIN 码。")
+
+                    client = LanClient(host, port)
+                    with tempfile.TemporaryDirectory(prefix="agysync_pull_") as td:
+                        tmp_zip = Path(td) / "pulled.agysync.zip"
+                        client.pull_bundle(token, conv_ids, tmp_zip, include_children=True)
+                        with app._write_lock:
+                            res = import_bundle(
+                                app.paths,
+                                tmp_zip,
+                                selected_ids=None,
+                                project_overrides=project_overrides,
+                                auto_create_projects=auto_create,
+                                skip_process_check=app.skip_process_check,
+                            )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lan/push":
+                    body = self._read_json()
+                    host = str(body.get("host") or "").strip()
+                    port = int(body.get("port") or DEFAULT_HTTP_PORT)
+                    conv_ids = body.get("conversation_ids") or []
+                    project_overrides = body.get("project_overrides") or {}
+                    auto_create = bool(body.get("auto_create_projects", True))
+                    token = app._peer_tokens.get(f"{host}:{port}")
+                    if not token:
+                        raise LanSyncError("尚未与该设备配对，请先点击连接并输入 6 位 PIN 码。")
+
+                    client = LanClient(host, port)
+                    with tempfile.TemporaryDirectory(prefix="agysync_push_") as td:
+                        tmp_zip = Path(td) / "pushed.agysync.zip"
+                        with app._write_lock:
+                            export_bundle(
+                                app.paths,
+                                conv_ids,
+                                tmp_zip,
+                                include_children=True,
+                                device_name=app.device_name,
+                                skip_process_check=app.skip_process_check,
+                            )
+                        res = client.push_bundle(
+                            token,
+                            tmp_zip,
+                            selected_ids=None,
+                            project_overrides=project_overrides,
+                            auto_create_projects=auto_create,
+                        )
+                    self._send_json(res)
+                    return
+
+                self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._handle_error(exc)
+
+    return AgySyncHandler
+
+
+def create_http_server(
+    app: AgySyncApp,
+    bind_host: str = "0.0.0.0",
+) -> ThreadingHTTPServer:
+    """Create a ThreadingHTTPServer bound to the configured host and port."""
+    handler_cls = _make_handler(app)
+    httpd = ThreadingHTTPServer((bind_host, app.http_port), handler_cls)
+    # Update actual port if 0 (ephemeral port in tests)
+    app.http_port = httpd.server_address[1]
+    if app.discovery:
+        app.discovery.http_port = app.http_port
+    return httpd

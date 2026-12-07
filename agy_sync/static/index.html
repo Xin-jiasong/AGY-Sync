@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY-Sync · Antigravity 对话迁移与局域网同步</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">AGY</div>
+        <div>
+          <h1>AGY-Sync</h1>
+          <p class="subtitle">Antigravity 跨工作区迁移 · 局域网选择性同步 · 离线冷备</p>
+        </div>
+      </div>
+
+      <div class="status-group">
+        <div class="info-chip" title="另一台电脑连接本机时输入的地址">
+          <span class="chip-label">本机局域网</span>
+          <code id="localLanAddr">加载中...</code>
+        </div>
+        <div class="info-chip pin-chip" title="对端首次连接需输入此 6 位 PIN 码">
+          <span class="chip-label">配对 PIN</span>
+          <code id="localPin">------</code>
+          <button id="btnRotatePin" class="btn-icon" title="重新生成 PIN">↻</button>
+        </div>
+        <div id="agyStatusPill" class="status-pill checking">检测中...</div>
+        <button id="btnRefreshAll" class="btn btn-secondary">刷新状态</button>
+      </div>
+    </header>
+
+    <div id="runningBanner" class="alert-banner hidden">
+      <div>
+        <strong>检测到 Antigravity 仍在运行：</strong>
+        <span id="runningProcText"></span>
+        。为防止 SQLite 数据库损坏，所有写入、迁移与导入操作已被安全锁定；请彻底退出 Antigravity（含右下角系统托盘图标）后点击「刷新状态」。
+      </div>
+    </div>
+
+    <div id="schemaBanner" class="alert-banner hidden">
+      <div>
+        <strong>Schema 自检告警：</strong>
+        <span id="schemaErrText"></span>
+      </div>
+    </div>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="move">工作区迁移</button>
+      <button class="tab" data-tab="lan">局域网同步</button>
+      <button class="tab" data-tab="archive">离线导入 / 导出</button>
+      <button class="tab" data-tab="snapshots">快照回滚 <span id="snapCountBadge" class="badge">0</span></button>
+    </nav>
+
+    <main class="main-content">
+      <!-- TAB 1: WORKSPACE MOVE -->
+      <section id="tab-move" class="tab-panel active">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <select id="moveFilterProject" class="input">
+              <option value="">全部工作区</option>
+            </select>
+            <input id="moveSearch" class="input search-input" type="text" placeholder="搜索对话标题 / ID..." />
+            <span id="moveSelectedCount" class="muted">已选 0 条</span>
+          </div>
+          <div class="toolbar-right">
+            <label class="inline-label">目标工作区：</label>
+            <select id="moveTargetProject" class="input"></select>
+            <button id="btnToggleAddProject" class="btn btn-secondary" title="将本地文件夹注册为 Antigravity 工作区">+ 注册工作区</button>
+            <button id="btnDoMove" class="btn btn-primary" disabled>移动到目标工作区</button>
+          </div>
+        </div>
+
+        <div id="addProjectBox" class="inline-card hidden">
+          <input id="newProjPath" class="input flex-1" type="text" placeholder="输入本地文件夹路径，例如 D:\data\Code\vsCode\ESP_IDF" />
+          <input id="newProjName" class="input" type="text" placeholder="显示名称（可选，默认目录名）" />
+          <button id="btnRegisterProject" class="btn btn-primary">确认注册</button>
+          <button id="btnCancelAddProject" class="btn btn-secondary">取消</button>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" id="moveCheckAll" /></th>
+                <th>对话标题</th>
+                <th>当前工作区</th>
+                <th class="col-num">步骤数</th>
+                <th class="col-size">大小</th>
+                <th class="col-time">最后修改</th>
+              </tr>
+            </thead>
+            <tbody id="moveTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 2: LAN SYNC -->
+      <section id="tab-lan" class="tab-panel">
+        <div class="card lan-connect-card">
+          <div class="lan-row">
+            <div class="field">
+              <label>局域网已发现设备</label>
+              <select id="lanPeerSelect" class="input">
+                <option value="">-- 手动输入下方 IP 或等待发现 --</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>对端 IP 地址</label>
+              <input id="lanHost" class="input" type="text" placeholder="例如 192.168.1.105" />
+            </div>
+            <div class="field field-sm">
+              <label>端口</label>
+              <input id="lanPort" class="input" type="number" value="18432" />
+            </div>
+            <div class="field field-sm">
+              <label>对端 6 位 PIN</label>
+              <input id="lanPin" class="input" type="text" maxlength="6" placeholder="123456" />
+            </div>
+            <div class="field field-btn">
+              <label>&nbsp;</label>
+              <button id="btnLanConnect" class="btn btn-primary">连接并比对</button>
+            </div>
+          </div>
+          <div id="lanPeerStatus" class="peer-status hidden"></div>
+        </div>
+
+        <div id="lanDiffSection" class="hidden">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <div class="filter-pills" id="lanFilterPills">
+                <button class="pill active" data-filter="all">全部</button>
+                <button class="pill" data-filter="only_remote">仅对端</button>
+                <button class="pill" data-filter="only_local">仅本端</button>
+                <button class="pill" data-filter="newer">有更新</button>
+                <button class="pill" data-filter="conflict">冲突</button>
+                <button class="pill" data-filter="synced">已一致</button>
+              </div>
+              <input id="lanSearch" class="input search-input" type="text" placeholder="搜索对话..." />
+            </div>
+            <div class="toolbar-right">
+              <label class="checkbox-inline">
+                <input type="checkbox" id="lanAutoCreateProj" checked />
+                缺失工作区按路径自动注册
+              </label>
+              <button id="btnLanPull" class="btn btn-primary" disabled>拉取选中到本地 (Pull)</button>
+              <button id="btnLanPush" class="btn btn-accent" disabled>推送选中到对端 (Push)</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="col-check"><input type="checkbox" id="lanCheckAll" /></th>
+                  <th>状态</th>
+                  <th>对话标题</th>
+                  <th>工作区路径</th>
+                  <th>本端 (步骤 / 时间)</th>
+                  <th>对端 (步骤 / 时间)</th>
+                </tr>
+              </thead>
+              <tbody id="lanTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: OFFLINE ARCHIVE -->
+      <section id="tab-archive" class="tab-panel">
+        <div class="split-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2>导出离线对话包 (.agysync.zip)</h2>
+              <button id="btnArchiveExport" class="btn btn-primary" disabled>导出选中对话</button>
+            </div>
+            <p class="muted">将选中的对话、Artifacts（brain）、标注与检索索引打包为单个便携压缩包，可用于重装系统冷备或 U 盘迁移。</p>
+            <div class="mini-toolbar">
+              <label class="checkbox-inline"><input type="checkbox" id="expCheckAll" /> 全选</label>
+              <input id="expSearch" class="input flex-1" type="text" placeholder="筛选要导出的对话..." />
+              <span id="expSelectedCount" class="muted">已选 0 条</span>
+            </div>
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="col-check"></th>
+                    <th>对话标题</th>
+                    <th>工作区</th>
+                    <th class="col-size">大小</th>
+                  </tr>
+                </thead>
+                <tbody id="expTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>导入离线对话包 (.agysync.zip)</h2>
+              <button id="btnArchiveImport" class="btn btn-accent" disabled>导入选中对话</button>
+            </div>
+            <p class="muted">选择 `.agysync.zip` 后先预览对话清单与工作区映射关系；支持自动按相同本地路径匹配或手动改绑目标工作区。</p>
+
+            <div class="upload-row">
+              <input type="file" id="importFileInput" accept=".zip,.agysync.zip" class="input flex-1" />
+              <label class="checkbox-inline">
+                <input type="checkbox" id="impAutoCreateProj" checked />
+                自动注册缺失工作区
+              </label>
+            </div>
+
+            <div id="impMetaInfo" class="muted meta-line hidden"></div>
+
+            <div class="table-wrap compact-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="col-check"><input type="checkbox" id="impCheckAll" /></th>
+                    <th>对话标题</th>
+                    <th>状态</th>
+                    <th>目标工作区映射</th>
+                  </tr>
+                </thead>
+                <tbody id="impTableBody">
+                  <tr><td colspan="4" class="empty-cell">请先选择一个 .agysync.zip 文件</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SNAPSHOTS -->
+      <section id="tab-snapshots" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2>操作前自动快照与回滚</h2>
+            <span class="muted">备份存放位置：<code id="backupRootPath"></code></span>
+          </div>
+          <p class="muted">每次执行「移动工作区」「局域网拉取/推送」或「离线导入」前，AGY-Sync 都会自动创建完整快照。若重启 Antigravity 后发现异常，可一键回滚。</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>快照 ID</th>
+                  <th>操作类型</th>
+                  <th>涉及对话数</th>
+                  <th>创建时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="snapTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
