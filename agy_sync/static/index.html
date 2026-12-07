@@ -341,13 +341,13 @@
             <h2>操作前自动快照与回滚</h2>
             <span class="muted">备份存放位置：<code id="backupRootPath"></code></span>
           </div>
-          <p class="muted">每次执行「移动工作区」「局域网拉取/推送」或「离线导入」前，AGY-Sync 都会自动创建完整快照。若重启 Antigravity 后发现异常，可一键回滚。</p>
+          <p class="muted">每次执行「移动工作区」「局域网拉取/推送」或「离线导入」前，AGY-Sync 都会自动创建完整快照。点击回滚将先展示影响预览，默认仅对涉及的对话执行<strong>行级精准回滚</strong>（不影响之后新增的其他对话），并自动创建回滚前保护快照。</p>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
                   <th>快照 ID</th>
-                  <th>操作类型</th>
+                  <th>操作 / 详情</th>
                   <th>涉及对话数</th>
                   <th>创建时间</th>
                   <th>操作</th>
@@ -359,6 +359,21 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Rollback Impact Preview Modal -->
+  <div id="rollbackModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>回滚影响预览与确认</h3>
+        <button id="btnCloseRollbackModal" class="btn-icon" title="关闭">✕</button>
+      </div>
+      <div id="rollbackModalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button id="btnCancelRollback" class="btn btn-secondary">取消</button>
+        <button id="btnConfirmRollback" class="btn btn-danger">确认执行回滚</button>
+      </div>
+    </div>
   </div>
 
   <div id="toastContainer" class="toast-container"></div>

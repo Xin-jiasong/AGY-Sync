@@ -22,7 +22,11 @@ const state = {
   lanDiff: [],
   lanFilter: "all",
   lanSelected: new Set(),
+  // Rollback modal
+  pendingRollbackPreview: null,
 };
+
+const LOCAL_CSRF = document.querySelector('meta[name="agy-csrf"]')?.content || "";
 
 const DIFF_LABELS = {
   only_remote: "仅对端",
@@ -74,9 +78,14 @@ async function copyText(text, label = "内容") {
 }
 
 async function apiJson(url, opts = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    ...(LOCAL_CSRF ? { "X-AGY-CSRF": LOCAL_CSRF } : {}),
+    ...(opts.headers || {}),
+  };
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     ...opts,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -226,7 +235,12 @@ function renderHeader(data) {
 
   const pill = document.getElementById("agyStatusPill");
   const runBanner = document.getElementById("runningBanner");
-  if (data.antigravity_running) {
+  if (data.process_check_error) {
+    pill.className = "status-pill blocked";
+    pill.textContent = "进程检测失败（写入已锁）";
+    document.getElementById("runningProcText").textContent = data.process_check_error;
+    runBanner.classList.remove("hidden");
+  } else if (data.antigravity_running) {
     pill.className = "status-pill blocked";
     pill.textContent = "Antigravity 运行中（写入已锁）";
     const procs = (data.running_processes || [])
@@ -262,11 +276,21 @@ function renderProjectSelectors(projects) {
   targetSel.innerHTML = `<option value="">-- 请选择目标工作区 --</option>`;
   sessFilterSel.innerHTML = `<option value="">全部工作区 (${projects.length})</option>`;
 
+  const nameCounts = {};
   for (const p of projects) {
-    const label = `${p.name} (${p.local_path})${p.exists_on_disk ? "" : " [目录不存在]"}`;
+    const k = p.name.toLowerCase();
+    nameCounts[k] = (nameCounts[k] || 0) + 1;
+  }
+
+  for (const p of projects) {
+    const isDup = nameCounts[p.name.toLowerCase()] > 1;
+    const idTag = `[${p.id.slice(0, 8)}]`;
+    const multiTag = (p.local_paths?.length || 1) > 1 ? ` [+${p.local_paths.length - 1}根]` : "";
+    const label = `${p.name} ${idTag} — ${p.local_path}${multiTag}${p.exists_on_disk ? "" : " [目录不存在]"}`;
+    const sessLabel = isDup ? `${p.name} (${p.local_path})` : p.name;
     filterSel.add(new Option(label, p.id));
     targetSel.add(new Option(label, p.id));
-    sessFilterSel.add(new Option(`${p.name}`, p.id));
+    sessFilterSel.add(new Option(sessLabel, p.id));
   }
   filterSel.value = prevFilter;
   targetSel.value = prevTarget;
@@ -1135,7 +1159,78 @@ function updateArchiveButtons() {
     blocked || !state.impUploadId || state.impSelected.size === 0;
 }
 
-// ---------- Tab 5: Snapshots ----------
+// ---------- Tab 5: Snapshots & Rollback Preview Modal ----------
+function closeRollbackModal() {
+  state.pendingRollbackPreview = null;
+  document.getElementById("rollbackModal").classList.add("hidden");
+}
+
+function openRollbackModal(preview) {
+  state.pendingRollbackPreview = preview;
+  const body = document.getElementById("rollbackModalBody");
+
+  const addedOthers = (preview.added_since_snapshot || []).filter((x) => !x.is_target);
+  const modOthers = preview.modified_other_since_snapshot || [];
+  const modTargets = preview.modified_targets_since_snapshot || [];
+
+  let html = `
+    <div class="impact-box">
+      <div><strong>快照 ID：</strong><code>${esc(preview.snapshot_id)}</code></div>
+      <div><strong>操作说明：</strong>${esc(preview.details || preview.action)}</div>
+      <div><strong>创建时间：</strong>${fmtTime(preview.created_at)} · 当时共 ${preview.snapshot_total_count} 条对话（当前 ${preview.current_total_count} 条）</div>
+    </div>
+  `;
+
+  if (modTargets.length > 0) {
+    const items = modTargets
+      .map((t) => `<li>${esc(t.title)}（步数 ${t.old_step_count} → ${t.new_step_count}）</li>`)
+      .join("");
+    html += `
+      <div class="impact-box warn">
+        <strong>⚠ 目标对话在快照之后有新进展（共 ${modTargets.length} 条）：</strong>
+        <div>无论选择哪种回滚模式，以下目标对话都将退回到快照当时的内容与步数：</div>
+        <ul class="impact-list">${items}</ul>
+      </div>
+    `;
+  }
+
+  if (addedOthers.length > 0 || modOthers.length > 0) {
+    const lostItems = [
+      ...addedOthers.map((x) => `<li>[新增对话] ${esc(x.title)}（${x.step_count} 步）</li>`),
+      ...modOthers.map((x) => `<li>[已有对话新轮次] ${esc(x.title)}（步数 ${x.old_step_count} → ${x.new_step_count}）</li>`),
+    ].join("");
+    html += `
+      <div class="impact-box danger">
+        <strong>🛡 检测到快照之后有 ${addedOthers.length} 条新增对话、${modOthers.length} 条其他对话更新：</strong>
+        <div>使用默认的<strong>「行级精准回滚」</strong>可完整保留它们；若改选「整文件完全回滚」，以下记录将被覆盖丢失：</div>
+        <ul class="impact-list">${lostItems}</ul>
+      </div>
+    `;
+  }
+
+  const canSurg = Boolean(preview.can_surgical);
+  html += `
+    <label class="mode-option">
+      <input type="radio" name="rollbackMode" value="surgical" ${canSurg ? "checked" : "disabled"} />
+      <div>
+        <strong>行级精准回滚（推荐）</strong>
+        <div class="muted">仅还原该快照涉及的 ${preview.target_conversation_ids.length} 条对话及其索引行，完全不影响快照之后新建或更新的其他对话。</div>
+      </div>
+    </label>
+    <label class="mode-option">
+      <input type="radio" name="rollbackMode" value="full" ${canSurg ? "" : "checked"} />
+      <div>
+        <strong>整文件完全回滚（高风险）</strong>
+        <div class="muted">将整个 conversation_summaries.db 与 agyhub_summaries_proto.pb 整文件覆盖回快照时刻。</div>
+      </div>
+    </label>
+    <div class="muted" style="font-size:12px;">💡 执行回滚前，AGY-Sync 会自动先创建一份 <code>pre_rollback</code> 保护快照，确保本次回滚本身也可撤销。</div>
+  `;
+
+  body.innerHTML = html;
+  document.getElementById("rollbackModal").classList.remove("hidden");
+}
+
 function renderSnapshots(snapshots) {
   const tbody = document.getElementById("snapTableBody");
   if (!snapshots || !snapshots.length) {
@@ -1148,12 +1243,15 @@ function renderSnapshots(snapshots) {
       (s) => `
       <tr>
         <td><code>${esc(s.snapshot_id)}</code></td>
-        <td>${esc(s.action)}</td>
+        <td>
+          <div>${esc(s.action)}</div>
+          ${s.details ? `<div class="ws-path">${esc(s.details)}</div>` : ""}
+        </td>
         <td>${(s.conversation_ids || []).length} 条</td>
         <td class="col-time">${fmtTime(s.created_at)}</td>
         <td>
           <button class="btn btn-danger btn-rollback" data-id="${esc(s.snapshot_id)}" ${blocked ? "disabled" : ""}>
-            回滚到此快照
+            回滚预览
           </button>
         </td>
       </tr>
@@ -1164,14 +1262,12 @@ function renderSnapshots(snapshots) {
   tbody.querySelectorAll(".btn-rollback").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       const snapId = e.target.dataset.id;
-      if (!confirm(`确定回滚到快照 ${snapId} 吗？这将还原当时受影响的数据库和文件。`)) return;
       try {
-        const res = await apiJson("/api/snapshots/rollback", {
+        const preview = await apiJson("/api/snapshots/preview", {
           method: "POST",
           body: JSON.stringify({ snapshot_id: snapId }),
         });
-        toast(`回滚完成：还原 ${res.restored_count} 项，清理新增 ${res.removed_count} 项`);
-        await refreshStatus();
+        openRollbackModal(preview);
       } catch (err) {
         toast(err.message, "err");
       }
@@ -1398,7 +1494,10 @@ function initEvents() {
     try {
       const res = await fetch("/api/export/download", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(LOCAL_CSRF ? { "X-AGY-CSRF": LOCAL_CSRF } : {}),
+        },
         body: JSON.stringify({ conversation_ids: ids }),
       });
       if (!res.ok) {
@@ -1425,7 +1524,10 @@ function initEvents() {
       const buf = await file.arrayBuffer();
       const res = await fetch("/api/import/inspect", {
         method: "POST",
-        headers: { "Content-Type": "application/zip" },
+        headers: {
+          "Content-Type": "application/zip",
+          ...(LOCAL_CSRF ? { "X-AGY-CSRF": LOCAL_CSRF } : {}),
+        },
         body: buf,
       });
       const data = await res.json().catch(() => ({}));
@@ -1473,6 +1575,29 @@ function initEvents() {
         }),
       });
       toast(`导入成功：共导入 ${res.count} 条对话（快照 ${res.snapshot_id}）`);
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Rollback modal events
+  document.getElementById("btnCloseRollbackModal").addEventListener("click", closeRollbackModal);
+  document.getElementById("btnCancelRollback").addEventListener("click", closeRollbackModal);
+  document.getElementById("btnConfirmRollback").addEventListener("click", async () => {
+    const preview = state.pendingRollbackPreview;
+    if (!preview) return;
+    const mode =
+      document.querySelector('input[name="rollbackMode"]:checked')?.value || "surgical";
+    try {
+      const res = await apiJson("/api/snapshots/rollback", {
+        method: "POST",
+        body: JSON.stringify({ snapshot_id: preview.snapshot_id, mode }),
+      });
+      closeRollbackModal();
+      toast(
+        `${mode === "surgical" ? "行级精准回滚" : "整文件回滚"}完成：还原 ${res.restored_count} 项，清理 ${res.removed_count} 项（已自动备份 ${res.safety_snapshot_id}）`
+      );
       await refreshStatus();
     } catch (err) {
       toast(err.message, "err");

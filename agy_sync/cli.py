@@ -133,7 +133,7 @@ def _cmd_snapshots(_args: argparse.Namespace) -> int:
 
 def _cmd_rollback(args: argparse.Namespace) -> int:
     paths = AntigravityPaths.default()
-    res = restore_snapshot(paths, args.snapshot_id)
+    res = restore_snapshot(paths, args.snapshot_id, mode=args.mode, create_safety_backup=True)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
@@ -179,8 +179,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_snaps = sub.add_parser("snapshots", help="列出操作前自动创建的备份快照")
     p_snaps.set_defaults(func=_cmd_snapshots)
 
-    p_rb = sub.add_parser("rollback", help="回滚到指定快照")
+    p_rb = sub.add_parser("rollback", help="回滚到指定快照（默认行级精准回滚）")
     p_rb.add_argument("snapshot_id", help="快照 ID")
+    p_rb.add_argument(
+        "--mode",
+        choices=("surgical", "full"),
+        default="surgical",
+        help="回滚模式：surgical 仅还原该快照涉及的对话（默认），full 整文件还原",
+    )
     p_rb.set_defaults(func=_cmd_rollback)
 
     return parser

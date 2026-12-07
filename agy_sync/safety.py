@@ -1,4 +1,4 @@
-"""Safety gates: Antigravity process detection, schema validation, and snapshot/rollback."""
+"""Safety gates: fail-closed process detection, schema validation, rollback preview & surgical rollback."""
 
 from __future__ import annotations
 
@@ -9,12 +9,19 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from .paths import AntigravityPaths
+from .proto_wire import (
+    extract_agyhub_entries,
+    remove_agyhub_summaries,
+    upsert_agyhub_summaries,
+)
 
 
 BLOCKING_PROCESS_NAMES = {"antigravity.exe", "language_server.exe"}
@@ -50,7 +57,11 @@ class RunningProcess:
 
 
 def detect_running_antigravity_processes() -> list[RunningProcess]:
-    """Detect running Antigravity or language_server processes on Windows via tasklist."""
+    """Detect running Antigravity or language_server processes on Windows via tasklist.
+
+    Fail-closed: raises SafetyError if process enumeration fails so writes are never
+    permitted blindly when Antigravity's status is unknown.
+    """
     if os.name != "nt":
         return []
     try:
@@ -59,10 +70,13 @@ def detect_running_antigravity_processes() -> list[RunningProcess]:
             text=True,
             encoding="utf-8",
             errors="ignore",
+            timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except Exception:
-        return []
+    except Exception as exc:
+        raise SafetyError(
+            f"无法检测 Antigravity 运行状态（tasklist 执行失败: {exc}），为防止数据库损坏已拒绝写入。"
+        ) from exc
 
     running: list[RunningProcess] = []
     reader = csv.reader(io.StringIO(output))
@@ -151,16 +165,60 @@ def validate_conversation_db_schema(db_path: Path) -> None:
         con.close()
 
 
+def _read_summaries_index(db_path: Path) -> dict[str, dict[str, Any]]:
+    if not db_path.exists():
+        return {}
+    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            """
+            SELECT conversation_id, title, step_count, last_modified_time, project_id, workspace_uris
+            FROM conversation_summaries
+            """
+        ).fetchall()
+    finally:
+        con.close()
+    return {
+        r[0]: {
+            "conversation_id": r[0],
+            "title": r[1] or "(无标题对话)",
+            "step_count": int(r[2] or 0),
+            "last_modified_time": str(r[3] or ""),
+            "project_id": r[4] or "",
+            "workspace_uris": r[5] or "",
+        }
+        for r in rows
+    }
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+
+
+def _remove_wal_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        side = db_path.with_name(db_path.name + suffix)
+        if side.exists():
+            try:
+                side.unlink()
+            except OSError:
+                pass
+
+
 def create_snapshot(
     paths: AntigravityPaths,
     action: str,
     conversation_ids: Iterable[str],
     extra_files: Iterable[Path] = (),
     include_brain: bool = False,
+    details: str = "",
 ) -> dict:
     """Create a restorable pre-write snapshot of all files that may be touched."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    safe_action = "".join(c if c.isalnum() or c in "-_" else "_" for c in action)[:40]
+    safe_action = "".join(c if c.isalnum() or c in "-_" else "_" for c in action)[:56]
     snap_id = f"{ts}_{safe_action}"
     snap_dir = paths.backup_root / snap_id
     files_dir = snap_dir / "files"
@@ -216,11 +274,20 @@ def create_snapshot(
             }
         )
 
+    index_snapshot: dict[str, dict[str, Any]] = {}
+    try:
+        index_snapshot = _read_summaries_index(paths.summaries_db)
+    except Exception:
+        pass
+
     meta = {
         "snapshot_id": snap_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "action": action,
+        "details": details,
         "conversation_ids": conv_list,
+        "total_conversations_at_snapshot": len(index_snapshot),
+        "index_snapshot": index_snapshot,
         "entries": entries,
     }
     (snap_dir / "meta.json").write_text(
@@ -244,7 +311,9 @@ def list_snapshots(paths: AntigravityPaths) -> list[dict]:
                         "snapshot_id": meta.get("snapshot_id", child.name),
                         "created_at": meta.get("created_at", ""),
                         "action": meta.get("action", ""),
+                        "details": meta.get("details", ""),
                         "conversation_ids": meta.get("conversation_ids", []),
+                        "total_conversations_at_snapshot": meta.get("total_conversations_at_snapshot"),
                         "file_count": len(meta.get("entries", [])),
                     }
                 )
@@ -253,14 +322,274 @@ def list_snapshots(paths: AntigravityPaths) -> list[dict]:
     return snaps
 
 
+def _find_snapshot_entry_path(snap_dir: Path, meta: dict, filename_suffix: str) -> Path | None:
+    files_dir = snap_dir / "files"
+    for entry in meta.get("entries", []):
+        orig_name = Path(entry["original_path"]).name
+        if orig_name == filename_suffix and entry.get("existed") and entry.get("backup_rel"):
+            p = files_dir / entry["backup_rel"]
+            if p.exists():
+                return p
+    return None
+
+
+def _materialize_snapshot_summaries_db(snap_dir: Path, meta: dict, tmp_dir: Path) -> Path | None:
+    """Copy snapshot's summaries DB (plus its backed-up WAL/SHM if any) into tmp_dir for clean read."""
+    db_src = _find_snapshot_entry_path(snap_dir, meta, "conversation_summaries.db")
+    if not db_src:
+        return None
+    dst = tmp_dir / "conversation_summaries.db"
+    shutil.copy2(db_src, dst)
+    for side_name in ("conversation_summaries.db-wal", "conversation_summaries.db-shm"):
+        side_src = _find_snapshot_entry_path(snap_dir, meta, side_name)
+        if side_src:
+            shutil.copy2(side_src, tmp_dir / side_name)
+    return dst
+
+
+def preview_rollback(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any]:
+    """Compare current Antigravity state against a snapshot to warn about potential data loss."""
+    snap_dir = paths.backup_root / snapshot_id
+    meta_file = snap_dir / "meta.json"
+    if not meta_file.exists():
+        raise SafetyError(f"快照不存在: {snapshot_id}")
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    target_ids = set(meta.get("conversation_ids") or [])
+
+    # Prefer recorded index_snapshot; fall back to reading backed-up summaries DB for legacy snapshots
+    snap_index = meta.get("index_snapshot")
+    if not isinstance(snap_index, dict) or not snap_index:
+        with tempfile.TemporaryDirectory(prefix="agysync_prev_") as td:
+            snap_db = _materialize_snapshot_summaries_db(snap_dir, meta, Path(td))
+            snap_index = _read_summaries_index(snap_db) if snap_db else {}
+
+    cur_index = _read_summaries_index(paths.summaries_db) if paths.summaries_db.exists() else {}
+
+    added_since: list[dict[str, Any]] = []
+    modified_other: list[dict[str, Any]] = []
+    modified_targets: list[dict[str, Any]] = []
+
+    for cid, cur in cur_index.items():
+        old = snap_index.get(cid)
+        if old is None:
+            added_since.append(
+                {
+                    "conversation_id": cid,
+                    "title": cur["title"],
+                    "step_count": cur["step_count"],
+                    "last_modified_time": cur["last_modified_time"],
+                    "is_target": cid in target_ids,
+                }
+            )
+        else:
+            changed = (
+                cur["step_count"] != old["step_count"]
+                or cur["last_modified_time"] != old["last_modified_time"]
+                or cur["project_id"] != old["project_id"]
+            )
+            if changed:
+                item = {
+                    "conversation_id": cid,
+                    "title": cur["title"],
+                    "old_step_count": old["step_count"],
+                    "new_step_count": cur["step_count"],
+                    "old_time": old["last_modified_time"],
+                    "new_time": cur["last_modified_time"],
+                }
+                if cid in target_ids:
+                    modified_targets.append(item)
+                else:
+                    modified_other.append(item)
+
+    snaps = list_snapshots(paths)
+    is_latest = bool(snaps and snaps[0]["snapshot_id"] == snapshot_id)
+    can_surgical = bool(target_ids) and _find_snapshot_entry_path(snap_dir, meta, "conversation_summaries.db") is not None
+
+    return {
+        "snapshot_id": snapshot_id,
+        "action": meta.get("action", ""),
+        "details": meta.get("details", ""),
+        "created_at": meta.get("created_at", ""),
+        "target_conversation_ids": sorted(target_ids),
+        "snapshot_total_count": len(snap_index),
+        "current_total_count": len(cur_index),
+        "is_latest_snapshot": is_latest,
+        "can_surgical": can_surgical,
+        "recommended_mode": "surgical" if can_surgical else "full",
+        "added_since_snapshot": added_since,
+        "modified_other_since_snapshot": modified_other,
+        "modified_targets_since_snapshot": modified_targets,
+    }
+
+
+def _restore_surgical(
+    paths: AntigravityPaths,
+    snap_dir: Path,
+    meta: dict,
+) -> tuple[int, int]:
+    """Surgically restore ONLY the conversations affected by this snapshot.
+
+    Preserves all conversations added or updated after the snapshot in both
+    conversation_summaries.db and agyhub_summaries_proto.pb.
+    """
+    target_ids = list(dict.fromkeys(meta.get("conversation_ids") or []))
+    if not target_ids:
+        raise SafetyError("该快照未记录目标对话列表，仅支持整文件回滚。")
+
+    files_dir = snap_dir / "files"
+    global_names = {
+        "conversation_summaries.db",
+        "conversation_summaries.db-wal",
+        "conversation_summaries.db-shm",
+        "agyhub_summaries_proto.pb",
+    }
+
+    restored = 0
+    removed = 0
+
+    # 1. Restore per-conversation files (conversations/<id>.db, annotations, brain, created project JSONs)
+    for entry in meta.get("entries", []):
+        orig = Path(entry["original_path"])
+        if orig.name in global_names:
+            continue
+        if entry["existed"]:
+            src = files_dir / entry["backup_rel"]
+            if not src.exists():
+                raise SafetyError(f"快照文件损坏，缺少: {src}")
+            if entry["is_dir"]:
+                if orig.exists():
+                    shutil.rmtree(orig)
+                orig.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, orig)
+            else:
+                orig.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, orig)
+            restored += 1
+        else:
+            if orig.exists():
+                if orig.is_dir():
+                    shutil.rmtree(orig)
+                else:
+                    orig.unlink()
+                removed += 1
+
+    # Clean stale WAL sidecars on restored conversation DBs if snapshot didn't have them
+    for cid in target_ids:
+        cdb = paths.conversation_db(cid)
+        if not cdb.exists():
+            _remove_wal_sidecars(cdb)
+
+    # 2. Surgically restore rows for target_ids in conversation_summaries.db
+    with tempfile.TemporaryDirectory(prefix="agysync_surg_") as td:
+        snap_sum_db = _materialize_snapshot_summaries_db(snap_dir, meta, Path(td))
+        if not snap_sum_db:
+            raise SafetyError("快照缺少 conversation_summaries.db，无法执行行级回滚。")
+
+        src_con = sqlite3.connect(str(snap_sum_db))
+        src_con.row_factory = sqlite3.Row
+        dst_con = sqlite3.connect(str(paths.summaries_db))
+        try:
+            dst_sum_cols = [
+                r[1] for r in dst_con.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+            ]
+            src_sum_cols = {
+                r[1] for r in src_con.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+            }
+            common_sum_cols = [c for c in dst_sum_cols if c in src_sum_cols]
+
+            dst_fts_cols = [
+                r[1] for r in dst_con.execute("PRAGMA table_info(conversations_fts)").fetchall()
+            ]
+            src_fts_cols = {
+                r[1] for r in src_con.execute("PRAGMA table_info(conversations_fts)").fetchall()
+            }
+            common_fts_cols = [c for c in dst_fts_cols if c in src_fts_cols]
+
+            sum_col_sql = ", ".join(f'"{c}"' for c in common_sum_cols)
+            sum_ph_sql = ", ".join("?" for _ in common_sum_cols)
+            fts_col_sql = ", ".join(f'"{c}"' for c in common_fts_cols)
+            fts_ph_sql = ", ".join("?" for _ in common_fts_cols)
+
+            with dst_con:
+                for cid in target_ids:
+                    # Replace conversation_summaries row
+                    dst_con.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (cid,))
+                    srow = src_con.execute(
+                        "SELECT * FROM conversation_summaries WHERE conversation_id = ?", (cid,)
+                    ).fetchone()
+                    if srow:
+                        dst_con.execute(
+                            f"INSERT INTO conversation_summaries ({sum_col_sql}) VALUES ({sum_ph_sql})",
+                            [srow[c] for c in common_sum_cols],
+                        )
+                        restored += 1
+                    else:
+                        removed += 1
+
+                    # Replace conversations_fts rows
+                    dst_con.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (cid,))
+                    for frow in src_con.execute(
+                        "SELECT * FROM conversations_fts WHERE conversation_id = ?", (cid,)
+                    ).fetchall():
+                        dst_con.execute(
+                            f"INSERT INTO conversations_fts ({fts_col_sql}) VALUES ({fts_ph_sql})",
+                            [frow[c] for c in common_fts_cols],
+                        )
+
+                    # Replace conversation_parents rows
+                    dst_con.execute("DELETE FROM conversation_parents WHERE conversation_id = ?", (cid,))
+                    for prow in src_con.execute(
+                        "SELECT conversation_id, parent_id FROM conversation_parents WHERE conversation_id = ?",
+                        (cid,),
+                    ).fetchall():
+                        dst_con.execute(
+                            "INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
+                            (prow[0], prow[1]),
+                        )
+            dst_con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            src_con.close()
+            dst_con.close()
+
+    # 3. Surgically restore target_ids in agyhub_summaries_proto.pb
+    snap_hub = _find_snapshot_entry_path(snap_dir, meta, "agyhub_summaries_proto.pb")
+    if snap_hub and paths.hub_summaries_pb.exists():
+        snap_entries = extract_agyhub_entries(snap_hub.read_bytes())
+        cur_pb = paths.hub_summaries_pb.read_bytes()
+        to_upsert = {cid: snap_entries[cid] for cid in target_ids if cid in snap_entries}
+        to_remove = [cid for cid in target_ids if cid not in snap_entries]
+        new_pb = cur_pb
+        if to_remove:
+            new_pb = remove_agyhub_summaries(new_pb, to_remove)
+        if to_upsert:
+            new_pb = upsert_agyhub_summaries(new_pb, to_upsert)
+        _atomic_write_bytes(paths.hub_summaries_pb, new_pb)
+
+    return restored, removed
+
+
 def restore_snapshot(
     paths: AntigravityPaths,
     snapshot_id: str,
     *,
+    mode: str = "surgical",
+    create_safety_backup: bool = True,
     skip_process_check: bool = False,
 ) -> dict:
-    """Restore files from a previously created snapshot."""
+    """Restore files from a previously created snapshot.
+
+    Args:
+        mode:
+          - "surgical" (default): restore only the conversations listed in this snapshot,
+            preserving any other conversations created or updated after the snapshot.
+          - "full": restore all snapshotted files wholesale (including entire summaries DB).
+        create_safety_backup: if True, create a pre_rollback snapshot first so rollback is reversible.
+    """
     assert_antigravity_closed(skip_process_check=skip_process_check)
+
+    if mode not in ("surgical", "full"):
+        raise SafetyError(f"不支持的回滚模式: {mode}")
 
     snap_dir = paths.backup_root / snapshot_id
     meta_file = snap_dir / "meta.json"
@@ -268,6 +597,29 @@ def restore_snapshot(
         raise SafetyError(f"快照不存在: {snapshot_id}")
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    target_ids = meta.get("conversation_ids") or []
+
+    safety_snap_id = ""
+    if create_safety_backup:
+        safety_snap = create_snapshot(
+            paths,
+            action=f"pre_rollback_{mode}",
+            conversation_ids=target_ids,
+            include_brain=True,
+            details=f"回滚 {snapshot_id} ({mode}) 前自动保护快照",
+        )
+        safety_snap_id = safety_snap["snapshot_id"]
+
+    if mode == "surgical":
+        restored, removed = _restore_surgical(paths, snap_dir, meta)
+        return {
+            "snapshot_id": snapshot_id,
+            "mode": "surgical",
+            "restored_count": restored,
+            "removed_count": removed,
+            "safety_snapshot_id": safety_snap_id,
+        }
+
     files_dir = snap_dir / "files"
     restored = 0
     removed = 0
@@ -288,7 +640,6 @@ def restore_snapshot(
                 shutil.copy2(src, orig)
             restored += 1
         else:
-            # File did not exist before the operation; remove it on rollback
             if orig.exists():
                 if orig.is_dir():
                     shutil.rmtree(orig)
@@ -298,6 +649,8 @@ def restore_snapshot(
 
     return {
         "snapshot_id": snapshot_id,
+        "mode": "full",
         "restored_count": restored,
         "removed_count": removed,
+        "safety_snapshot_id": safety_snap_id,
     }

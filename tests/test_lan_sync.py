@@ -15,11 +15,14 @@ from agy_sync.store import list_conversations
 from tests.test_store_and_safety import create_mock_antigravity, seed_conversation
 
 
-def _post_json(url: str, body: dict) -> tuple[int, dict]:
+def _post_json(url: str, body: dict, csrf_token: str = "") -> tuple[int, dict]:
+    headers = {"Content-Type": "application/json"}
+    if csrf_token:
+        headers["X-AGY-CSRF"] = csrf_token
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -114,6 +117,7 @@ class TestLanSyncEndToEnd(unittest.TestCase):
                 code, _ = _post_json(
                     f"{base_a}/api/lan/connect",
                     {"host": "127.0.0.1", "port": app_b.http_port, "pin": "000000"},
+                    csrf_token=app_a.local_csrf_token,
                 )
                 self.assertEqual(code, 502)
 
@@ -121,6 +125,7 @@ class TestLanSyncEndToEnd(unittest.TestCase):
                 code, res = _post_json(
                     f"{base_a}/api/lan/connect",
                     {"host": "127.0.0.1", "port": app_b.http_port, "pin": "654321"},
+                    csrf_token=app_a.local_csrf_token,
                 )
                 self.assertEqual(code, 200)
                 diff_by_id = {d["conversation_id"]: d["status"] for d in res["diff"]}
@@ -136,6 +141,7 @@ class TestLanSyncEndToEnd(unittest.TestCase):
                         "port": app_b.http_port,
                         "conversation_ids": [c_only_b, c_shared],
                     },
+                    csrf_token=app_a.local_csrf_token,
                 )
                 self.assertEqual(code, 200)
                 self.assertEqual(pull_res["count"], 2)
@@ -153,6 +159,7 @@ class TestLanSyncEndToEnd(unittest.TestCase):
                         "port": app_b.http_port,
                         "conversation_ids": [c_only_a],
                     },
+                    csrf_token=app_a.local_csrf_token,
                 )
                 self.assertEqual(code, 200)
                 self.assertEqual(push_res["count"], 1)
@@ -164,6 +171,7 @@ class TestLanSyncEndToEnd(unittest.TestCase):
                 code, res2 = _post_json(
                     f"{base_a}/api/lan/connect",
                     {"host": "127.0.0.1", "port": app_b.http_port, "pin": ""},
+                    csrf_token=app_a.local_csrf_token,
                 )
                 self.assertEqual(code, 200)
                 for item in res2["diff"]:

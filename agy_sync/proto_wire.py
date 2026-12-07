@@ -132,9 +132,16 @@ def _make_msg_field(field_number: int, subfields: list[WireField]) -> WireField:
 
 
 def _rewrite_workspace_submessage(payload: bytes, uri_plain: str, context: str) -> bytes:
-    """Rewrite a workspace submessage (field 1 = uri_plain, field 3 = git root cleared)."""
+    """Rewrite a workspace submessage (field 1 = uri_plain; preserve field 3 git root if same path)."""
     sub = decode_fields(payload)
     found_uri = False
+    old_uri = ""
+    for f in sub:
+        if f.field_number == 1 and f.wire_type == 2:
+            old_uri = _decode_utf8(f.payload, f"{context}.field1")
+            break
+    same_workspace = bool(old_uri) and old_uri.rstrip("/").lower() == uri_plain.rstrip("/").lower()
+
     new_sub: list[WireField] = []
     for f in sub:
         if f.field_number == 1:
@@ -146,8 +153,11 @@ def _rewrite_workspace_submessage(payload: bytes, uri_plain: str, context: str) 
             new_sub.append(WireField(1, 2, f.raw_tag, uri_plain.encode("utf-8")))
             found_uri = True
         elif f.field_number == 3 and f.wire_type == 2:
-            # Clear stale git/repo root URI from old workspace
-            new_sub.append(WireField(3, 2, f.raw_tag, b""))
+            if same_workspace:
+                new_sub.append(f)
+            else:
+                # Clear stale git/repo root URI when moved to a different workspace path
+                new_sub.append(WireField(3, 2, f.raw_tag, b""))
         else:
             new_sub.append(f)
     if not found_uri:
@@ -161,16 +171,18 @@ def rewrite_trajectory_metadata(
     uri_encoded: str,
     project_id: str,
     *,
+    extra_plain_uris: Iterable[str] = (),
     strict_fingerprint: bool = True,
 ) -> bytes:
     """Rewrite workspace URIs and project_id inside trajectory_metadata_blob.data or raw_summary.field17.
 
     Target fields verified on Antigravity 2.0:
-      - field 1 (msg): workspace info -> subfield 1 = uri_plain, subfield 3 = ''
+      - field 1 (repeated msg): workspace info -> subfield 1 = uri_plain, subfield 3 = git root
       - field 7 (str): primary workspace URI (URL-encoded colon) -> uri_encoded
       - field 18 (str): project_id UUID -> project_id
     """
     fields = decode_fields(blob)
+    all_plain_uris = [uri_plain, *(u for u in extra_plain_uris if u and u != uri_plain)]
     new_fields: list[WireField] = []
     saw_f1 = False
     saw_f7 = False
@@ -181,10 +193,15 @@ def rewrite_trajectory_metadata(
             if f.wire_type != 2:
                 raise ProtoWireError(f"trajectory_metadata.field1 expected wire_type 2, got {f.wire_type}")
             if not saw_f1:
-                updated = _rewrite_workspace_submessage(f.payload, uri_plain, "trajectory_metadata.field1")
-                new_fields.append(WireField(1, 2, f.raw_tag, updated))
+                updated_primary = _rewrite_workspace_submessage(
+                    f.payload, all_plain_uris[0], "trajectory_metadata.field1"
+                )
+                new_fields.append(WireField(1, 2, f.raw_tag, updated_primary))
+                for extra_uri in all_plain_uris[1:]:
+                    new_fields.append(
+                        _make_msg_field(1, [_make_string_field(1, extra_uri), _make_string_field(3, "")])
+                    )
                 saw_f1 = True
-            # Drop extra repeated workspace entries when moving to a single target workspace
         elif f.field_number == 7:
             if f.wire_type != 2:
                 raise ProtoWireError(f"trajectory_metadata.field7 expected wire_type 2, got {f.wire_type}")
@@ -211,7 +228,11 @@ def rewrite_trajectory_metadata(
         )
 
     if not saw_f1:
-        new_fields.insert(0, _make_msg_field(1, [_make_string_field(1, uri_plain), _make_string_field(3, "")]))
+        insert_msgs = [
+            _make_msg_field(1, [_make_string_field(1, u), _make_string_field(3, "")])
+            for u in all_plain_uris
+        ]
+        new_fields = insert_msgs + new_fields
     if not saw_f7:
         new_fields.append(_make_string_field(7, uri_encoded))
     if not saw_f18:
@@ -226,15 +247,17 @@ def rewrite_raw_summary(
     uri_encoded: str,
     project_id: str,
     *,
+    extra_plain_uris: Iterable[str] = (),
     strict_fingerprint: bool = True,
 ) -> bytes:
     """Rewrite workspace URIs and project_id inside conversation_summaries.raw_summary.
 
     Target fields verified on Antigravity 2.0:
-      - field 9 (msg): workspace info -> subfield 1 = uri_plain, subfield 3 = ''
+      - field 9 (repeated msg): workspace info -> subfield 1 = uri_plain
       - field 17 (msg): embedded trajectory metadata -> rewritten via rewrite_trajectory_metadata
     """
     fields = decode_fields(blob)
+    all_plain_uris = [uri_plain, *(u for u in extra_plain_uris if u and u != uri_plain)]
     new_fields: list[WireField] = []
     saw_f9 = False
     saw_f17 = False
@@ -244,8 +267,14 @@ def rewrite_raw_summary(
             if f.wire_type != 2:
                 raise ProtoWireError(f"raw_summary.field9 expected wire_type 2, got {f.wire_type}")
             if not saw_f9:
-                updated = _rewrite_workspace_submessage(f.payload, uri_plain, "raw_summary.field9")
-                new_fields.append(WireField(9, 2, f.raw_tag, updated))
+                updated_primary = _rewrite_workspace_submessage(
+                    f.payload, all_plain_uris[0], "raw_summary.field9"
+                )
+                new_fields.append(WireField(9, 2, f.raw_tag, updated_primary))
+                for extra_uri in all_plain_uris[1:]:
+                    new_fields.append(
+                        _make_msg_field(9, [_make_string_field(1, extra_uri), _make_string_field(3, "")])
+                    )
                 saw_f9 = True
         elif f.field_number == 17:
             if f.wire_type != 2:
@@ -255,6 +284,7 @@ def rewrite_raw_summary(
                 uri_plain,
                 uri_encoded,
                 project_id,
+                extra_plain_uris=extra_plain_uris,
                 strict_fingerprint=strict_fingerprint,
             )
             new_fields.append(WireField(17, 2, f.raw_tag, updated))
@@ -266,7 +296,8 @@ def rewrite_raw_summary(
         raise ProtoWireError("Schema fingerprint mismatch: raw_summary missing field 17")
 
     if not saw_f9:
-        new_fields.append(_make_msg_field(9, [_make_string_field(1, uri_plain), _make_string_field(3, "")]))
+        for u in all_plain_uris:
+            new_fields.append(_make_msg_field(9, [_make_string_field(1, u), _make_string_field(3, "")]))
 
     return encode_fields(new_fields)
 
@@ -336,3 +367,41 @@ def upsert_agyhub_summaries(pb_bytes: bytes, updates: dict[str, bytes]) -> bytes
         new_fields.append(WireField(1, 2, make_tag(1, 2), entry_payload))
 
     return encode_fields(new_fields)
+
+
+def extract_agyhub_entries(pb_bytes: bytes) -> dict[str, bytes]:
+    """Return mapping of conversation_id -> raw_summary bytes from agyhub_summaries_proto.pb."""
+    result: dict[str, bytes] = {}
+    if not pb_bytes:
+        return result
+    for f in decode_fields(pb_bytes):
+        if f.field_number == 1 and f.wire_type == 2:
+            cid = ""
+            raw = b""
+            for ef in decode_fields(f.payload):
+                if ef.field_number == 1 and ef.wire_type == 2:
+                    cid = _decode_utf8(ef.payload, "agyhub.entry.field1")
+                elif ef.field_number == 2 and ef.wire_type == 2:
+                    raw = ef.payload
+            if cid:
+                result[cid] = raw
+    return result
+
+
+def remove_agyhub_summaries(pb_bytes: bytes, remove_ids: Iterable[str]) -> bytes:
+    """Remove specified conversation_id entries from agyhub_summaries_proto.pb, keeping all others intact."""
+    to_remove = set(remove_ids)
+    if not pb_bytes or not to_remove:
+        return pb_bytes
+    kept: list[WireField] = []
+    for f in decode_fields(pb_bytes):
+        if f.field_number == 1 and f.wire_type == 2:
+            cid = ""
+            for ef in decode_fields(f.payload):
+                if ef.field_number == 1 and ef.wire_type == 2:
+                    cid = _decode_utf8(ef.payload, "agyhub.entry.field1")
+                    break
+            if cid in to_remove:
+                continue
+        kept.append(f)
+    return encode_fields(kept)

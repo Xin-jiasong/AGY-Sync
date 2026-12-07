@@ -35,6 +35,7 @@ from .safety import (
     SafetyError,
     assert_antigravity_closed,
     create_snapshot,
+    restore_snapshot,
     validate_conversation_db_schema,
     validate_summaries_schema,
 )
@@ -58,9 +59,30 @@ class ProjectInfo:
     path_key: str
     folder_name: str
     exists_on_disk: bool
+    folder_uris: list[str] = None  # type: ignore[assignment]
+    local_paths: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.folder_uris is None:
+            self.folder_uris = [self.folder_uri] if self.folder_uri else []
+        if self.local_paths is None:
+            self.local_paths = [self.local_path] if self.local_path else []
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _target_uris_for_project(target: ProjectInfo) -> tuple[str, str, list[str], list[str]]:
+    """Return (primary_plain, primary_encoded, extra_plains, all_encoded_uris) for a project."""
+    raw_paths = target.local_paths or [target.local_path]
+    plains: list[str] = []
+    encodeds: list[str] = []
+    for lp in raw_paths:
+        p_uri, e_uri = windows_path_to_uris(lp)
+        if e_uri not in encodeds:
+            plains.append(p_uri)
+            encodeds.append(e_uri)
+    return plains[0], encodeds[0], plains[1:], encodeds
 
 
 def _sha256_file(path: Path) -> str:
@@ -148,18 +170,23 @@ def list_projects(paths: AntigravityPaths) -> list[ProjectInfo]:
         if not isinstance(data, dict) or data.get("sidecar"):
             continue
         resources = (data.get("projectResources") or {}).get("resources") or []
-        folder_uri = ""
+        all_uris: list[str] = []
+        all_paths: list[str] = []
         for r in resources:
             if isinstance(r, dict) and r.get("folderUri"):
-                folder_uri = r["folderUri"]
-                break
-        if not folder_uri:
+                u = str(r["folderUri"])
+                try:
+                    lp = uri_to_windows_path(u)
+                except ValueError:
+                    continue
+                if u not in all_uris:
+                    all_uris.append(u)
+                    all_paths.append(lp)
+        if not all_uris:
             continue
-        try:
-            local_path = uri_to_windows_path(folder_uri)
-            path_key = normalize_windows_path_key(local_path)
-        except ValueError:
-            continue
+        folder_uri = all_uris[0]
+        local_path = all_paths[0]
+        path_key = normalize_windows_path_key(local_path)
         projects.append(
             ProjectInfo(
                 id=str(data.get("id") or pfile.stem),
@@ -169,6 +196,8 @@ def list_projects(paths: AntigravityPaths) -> list[ProjectInfo]:
                 path_key=path_key,
                 folder_name=folder_basename(local_path),
                 exists_on_disk=Path(local_path).exists(),
+                folder_uris=all_uris,
+                local_paths=all_paths,
             )
         )
     projects.sort(key=lambda p: (p.name.lower(), p.local_path.lower()))
@@ -343,23 +372,38 @@ def expand_with_children(
     return ordered
 
 
-def _rewrite_single_conv_db(
+def _precompute_conv_db_blob(
     db_path: Path,
     uri_plain: str,
     uri_encoded: str,
     project_id: str,
-) -> None:
+    *,
+    extra_plain_uris: Iterable[str] = (),
+) -> bytes:
+    """Read-only validate and pre-compute rewritten trajectory_metadata_blob without touching disk."""
     validate_conversation_db_schema(db_path)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
     try:
         row = con.execute(
             "SELECT data FROM trajectory_metadata_blob WHERE id='main'"
         ).fetchone()
         if not row or not row[0]:
             raise StoreError(f"{db_path.name} 缺少 trajectory_metadata_blob(id='main')")
-        new_blob = rewrite_trajectory_metadata(
-            row[0], uri_plain, uri_encoded, project_id, strict_fingerprint=True
+        return rewrite_trajectory_metadata(
+            row[0],
+            uri_plain,
+            uri_encoded,
+            project_id,
+            extra_plain_uris=extra_plain_uris,
+            strict_fingerprint=True,
         )
+    finally:
+        con.close()
+
+
+def _write_conv_db_blob(db_path: Path, new_blob: bytes) -> None:
+    con = sqlite3.connect(str(db_path))
+    try:
         con.execute(
             "UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'",
             (new_blob,),
@@ -388,7 +432,14 @@ def move_conversations(
     include_children: bool = True,
     skip_process_check: bool = False,
 ) -> dict[str, Any]:
-    """Move selected local conversations to another registered local workspace/project."""
+    """Move selected local conversations to another registered local workspace/project.
+
+    Uses a two-phase commit pattern:
+      Phase 1 (read-only): pre-computes and fingerprint-validates ALL DB blobs, raw_summary blobs,
+                           and agyhub_summaries_proto.pb in memory before modifying any file.
+      Phase 2 (write):     creates a snapshot and writes all three stores; any failure triggers
+                           automatic snapshot rollback so no partial inconsistent state remains.
+    """
     if not conversation_ids:
         raise StoreError("请至少选择一条对话。")
 
@@ -400,27 +451,28 @@ def move_conversations(
     if not target:
         raise StoreError(f"目标工作区不存在: {target_project_id}")
 
-    uri_plain, uri_encoded = windows_path_to_uris(target.local_path)
+    uri_plain, uri_encoded, extra_plains, all_encoded_uris = _target_uris_for_project(target)
     expanded_ids = expand_with_children(paths, conversation_ids, include_children=include_children)
 
-    # Filter out conversations already belonging to the target workspace
-    target_uris_json = json.dumps([uri_encoded])
-    con_check = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
+    # Phase 1: Pure read-only pre-computation & validation (zero writes!)
+    target_uris_json = json.dumps(all_encoded_uris)
+    con_ro = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
+    con_ro.row_factory = sqlite3.Row
     try:
-        current_meta = {
-            r[0]: (r[1] or "", r[2] or "")
-            for r in con_check.execute(
-                "SELECT conversation_id, project_id, workspace_uris FROM conversation_summaries"
+        current_rows = {
+            r["conversation_id"]: r
+            for r in con_ro.execute(
+                "SELECT conversation_id, project_id, workspace_uris, raw_summary FROM conversation_summaries"
             ).fetchall()
         }
     finally:
-        con_check.close()
+        con_ro.close()
 
     target_ids: list[str] = []
     skipped_ids: list[str] = []
     for cid in expanded_ids:
-        cur_proj, cur_uris = current_meta.get(cid, ("", ""))
-        if cur_proj == target.id and cur_uris == target_uris_json:
+        crow = current_rows.get(cid)
+        if crow and (crow["project_id"] or "") == target.id and (crow["workspace_uris"] or "") == target_uris_json:
             skipped_ids.append(cid)
         else:
             target_ids.append(cid)
@@ -428,87 +480,116 @@ def move_conversations(
     if not target_ids:
         raise StoreError(f"所选对话均已在目标工作区「{target.name}」中，无需迁移。")
 
-    # Pre-validate every conversation DB before writing anything
-    for cid in target_ids:
-        validate_conversation_db_schema(paths.conversation_db(cid))
-
-    snapshot = create_snapshot(
-        paths,
-        action=f"move_to_{target.name}",
-        conversation_ids=target_ids,
-        include_brain=False,
-    )
-
+    prepared_db_blobs: dict[str, bytes] = {}
+    prepared_raw_summaries: dict[str, bytes | None] = {}
     hub_updates: dict[str, bytes] = {}
 
-    # 1. Rewrite each conversation's own .db
     for cid in target_ids:
-        _rewrite_single_conv_db(paths.conversation_db(cid), uri_plain, uri_encoded, target.id)
+        prepared_db_blobs[cid] = _precompute_conv_db_blob(
+            paths.conversation_db(cid),
+            uri_plain,
+            uri_encoded,
+            target.id,
+            extra_plain_uris=extra_plains,
+        )
+        crow = current_rows.get(cid)
+        if not crow:
+            raise StoreError(f"conversation_summaries.db 中未找到对话 {cid}")
+        raw_blob = crow["raw_summary"]
+        if raw_blob:
+            new_raw = rewrite_raw_summary(
+                raw_blob,
+                uri_plain,
+                uri_encoded,
+                target.id,
+                extra_plain_uris=extra_plains,
+                strict_fingerprint=True,
+            )
+            prepared_raw_summaries[cid] = new_raw
+            hub_updates[cid] = new_raw
+        else:
+            prepared_raw_summaries[cid] = raw_blob
 
-    # 2. Rewrite conversation_summaries.db (summaries table + FTS5 metadata row)
-    con = sqlite3.connect(str(paths.summaries_db))
-    con.row_factory = sqlite3.Row
-    try:
-        fts_cols = [r[1] for r in con.execute("PRAGMA table_info(conversations_fts)").fetchall()]
-        with con:
-            for cid in target_ids:
-                srow = con.execute(
-                    "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?",
-                    (cid,),
-                ).fetchone()
-                if not srow:
-                    raise StoreError(f"conversation_summaries.db 中未找到对话 {cid}")
-
-                raw_blob = srow["raw_summary"]
-                if raw_blob:
-                    new_raw = rewrite_raw_summary(
-                        raw_blob, uri_plain, uri_encoded, target.id, strict_fingerprint=True
-                    )
-                    hub_updates[cid] = new_raw
-                else:
-                    new_raw = raw_blob
-
-                con.execute(
-                    """
-                    UPDATE conversation_summaries
-                    SET workspace_uris = ?, project_id = ?, raw_summary = ?
-                    WHERE conversation_id = ?
-                    """,
-                    (json.dumps([uri_encoded]), target.id, new_raw, cid),
-                )
-
-                # Update FTS5 metadata row (chunk_index = -1) via safe DELETE + INSERT
-                meta_fts = con.execute(
-                    "SELECT * FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1",
-                    (cid,),
-                ).fetchall()
-                if meta_fts:
-                    updated_rows = []
-                    for frow in meta_fts:
-                        row_dict = dict(frow)
-                        row_dict["workspace"] = target.folder_name
-                        row_dict["project"] = target.name
-                        updated_rows.append(row_dict)
-                    con.execute(
-                        "DELETE FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1",
-                        (cid,),
-                    )
-                    col_sql = ", ".join(f'"{c}"' for c in fts_cols)
-                    placeholders = ", ".join("?" for _ in fts_cols)
-                    for rd in updated_rows:
-                        con.execute(
-                            f"INSERT INTO conversations_fts ({col_sql}) VALUES ({placeholders})",
-                            [rd.get(c, "") for c in fts_cols],
-                        )
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        con.close()
-
-    # 3. Update agyhub_summaries_proto.pb
+    prepared_hub_bytes: bytes | None = None
     if hub_updates:
         old_pb = paths.hub_summaries_pb.read_bytes() if paths.hub_summaries_pb.exists() else b""
-        new_pb = upsert_agyhub_summaries(old_pb, hub_updates)
-        _atomic_write_bytes(paths.hub_summaries_pb, new_pb)
+        prepared_hub_bytes = upsert_agyhub_summaries(old_pb, hub_updates)
+
+    # Phase 2: Create disambiguated snapshot and write atomically with auto-rollback on error
+    snapshot = create_snapshot(
+        paths,
+        action=f"move_to_{target.name}_{target.id[:8]}",
+        conversation_ids=target_ids,
+        include_brain=False,
+        details=f"目标工作区: {target.name} ({target.id[:8]}) — {target.local_path}",
+    )
+
+    try:
+        # 1. Write pre-computed trajectory blobs into each conversation's .db
+        for cid in target_ids:
+            _write_conv_db_blob(paths.conversation_db(cid), prepared_db_blobs[cid])
+
+        # 2. Update conversation_summaries.db (summaries table + FTS5 metadata row) in a single transaction
+        con = sqlite3.connect(str(paths.summaries_db))
+        con.row_factory = sqlite3.Row
+        try:
+            fts_cols = [r[1] for r in con.execute("PRAGMA table_info(conversations_fts)").fetchall()]
+            with con:
+                for cid in target_ids:
+                    con.execute(
+                        """
+                        UPDATE conversation_summaries
+                        SET workspace_uris = ?, project_id = ?, raw_summary = ?
+                        WHERE conversation_id = ?
+                        """,
+                        (target_uris_json, target.id, prepared_raw_summaries[cid], cid),
+                    )
+
+                    meta_fts = con.execute(
+                        "SELECT * FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1",
+                        (cid,),
+                    ).fetchall()
+                    if meta_fts:
+                        updated_rows = []
+                        for frow in meta_fts:
+                            row_dict = dict(frow)
+                            row_dict["workspace"] = target.folder_name
+                            row_dict["project"] = target.name
+                            updated_rows.append(row_dict)
+                        con.execute(
+                            "DELETE FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1",
+                            (cid,),
+                        )
+                        col_sql = ", ".join(f'"{c}"' for c in fts_cols)
+                        placeholders = ", ".join("?" for _ in fts_cols)
+                        for rd in updated_rows:
+                            con.execute(
+                                f"INSERT INTO conversations_fts ({col_sql}) VALUES ({placeholders})",
+                                [rd.get(c, "") for c in fts_cols],
+                            )
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            con.close()
+
+        # 3. Write pre-computed agyhub_summaries_proto.pb atomically
+        if prepared_hub_bytes is not None:
+            _atomic_write_bytes(paths.hub_summaries_pb, prepared_hub_bytes)
+    except Exception as exc:
+        try:
+            restore_snapshot(
+                paths,
+                snapshot["snapshot_id"],
+                mode="full",
+                create_safety_backup=False,
+                skip_process_check=True,
+            )
+        except Exception as rb_exc:
+            raise StoreError(
+                f"迁移写入失败（{exc}），且自动回滚失败（{rb_exc}）。请手动使用快照 {snapshot['snapshot_id']} 恢复。"
+            ) from exc
+        raise StoreError(
+            f"迁移写入中途失败，已自动回滚至操作前状态（快照 {snapshot['snapshot_id']}）: {exc}"
+        ) from exc
 
     return {
         "moved_ids": target_ids,
@@ -802,170 +883,221 @@ def import_bundle(
                 + "\n".join(f"- {u}" for u in unmapped)
             )
 
-        # Pre-calculate new project files if any so snapshot records them as non-existent (for clean rollback)
-        created_projects: list[dict[str, Any]] = []
-        created_proj_files: list[Path] = []
-        # Create new projects AFTER taking snapshot? We can create them after snapshot and still list them,
-        # OR create snapshot first, then register projects and append to snapshot meta!
-        # Even cleaner: register projects after snapshot and record in meta, OR pass pre-generated IDs!
-        # Let's pre-allocate snapshot first, then append created project files to snapshot meta!
-        conv_ids = [e["conversation_id"] for e in entries]
-        snapshot = create_snapshot(
-            paths,
-            action=f"import_{len(conv_ids)}_convs",
-            conversation_ids=conv_ids,
-            include_brain=True,
-        )
-
-        # Now register any missing projects
-        for pkey, (src_path, src_name) in pending_creations.items():
-            proj_info, proj_file = register_project(paths, src_path, name=src_name)
-            by_path_key[proj_info.path_key] = proj_info
-            created_projects.append(proj_info.to_dict())
-            created_proj_files.append(proj_file)
-
-        if created_proj_files:
-            meta_file = paths.backup_root / snapshot["snapshot_id"] / "meta.json"
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            for pf in created_proj_files:
-                meta["entries"].append(
-                    {
-                        "original_path": str(pf),
-                        "existed": False,
-                        "is_dir": False,
-                        "backup_rel": "",
-                    }
-                )
-            meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        for entry in entries:
-            cid = entry["conversation_id"]
-            if cid not in resolved_targets:
-                resolved_targets[cid] = by_path_key[entry["source_path_key"]]
-
-        # Extract and rewrite each conversation
-        hub_updates: dict[str, bytes] = {}
-        remapped_report: list[dict[str, str]] = []
-
+        # Pre-validate & stage all imported DBs and protobufs inside temp dir BEFORE mutating live files
         with tempfile.TemporaryDirectory(prefix="agysync_imp_") as tmpdir:
             tmp_root = Path(tmpdir)
-            con = sqlite3.connect(str(paths.summaries_db))
+            staged_dbs: dict[str, Path] = {}
+            staged_srows: dict[str, dict[str, Any]] = {}
+            hub_updates: dict[str, bytes] = {}
+
+            # Reserve UUIDs for any projects that need auto-registration so we can pre-compute blobs first
+            planned_new_projects: dict[str, tuple[ProjectInfo, dict[str, Any], Path]] = {}
+            for pkey, (src_path, src_name) in pending_creations.items():
+                _, enc_uri = windows_path_to_uris(src_path)
+                clean_p = uri_to_windows_path(enc_uri)
+                new_id = str(uuid.uuid4())
+                proj_name = (src_name or folder_basename(clean_p)).strip() or folder_basename(clean_p)
+                proj_payload = {
+                    "id": new_id,
+                    "name": proj_name,
+                    "projectResources": {"resources": [{"folderUri": enc_uri}]},
+                    "permissionGrants": {"v2Migrated": True},
+                    "settings": {},
+                    "isWorkspaceOnly": False,
+                }
+                pinfo = ProjectInfo(
+                    id=new_id,
+                    name=proj_name,
+                    folder_uri=enc_uri,
+                    local_path=clean_p,
+                    path_key=normalize_windows_path_key(clean_p),
+                    folder_name=folder_basename(clean_p),
+                    exists_on_disk=Path(clean_p).exists(),
+                    folder_uris=[enc_uri],
+                    local_paths=[clean_p],
+                )
+                pfile = paths.projects_dir / f"{new_id}.json"
+                planned_new_projects[pkey] = (pinfo, proj_payload, pfile)
+                by_path_key[pinfo.path_key] = pinfo
+
+            for entry in entries:
+                cid = entry["conversation_id"]
+                if cid not in resolved_targets:
+                    resolved_targets[cid] = by_path_key[entry["source_path_key"]]
+
+            # Phase 1: Extract & rewrite every DB and summary in temp dir (zero live disk writes!)
+            for entry in entries:
+                cid = entry["conversation_id"]
+                target = resolved_targets[cid]
+                uri_plain, uri_encoded, extra_plains, all_encoded_uris = _target_uris_for_project(target)
+
+                db_member = f"conversations/{cid}.db"
+                if db_member not in zf.namelist():
+                    raise StoreError(f"导入包缺少文件: {db_member}")
+                tmp_db = tmp_root / f"{cid}.db"
+                tmp_db.write_bytes(zf.read(db_member))
+                new_blob = _precompute_conv_db_blob(
+                    tmp_db, uri_plain, uri_encoded, target.id, extra_plain_uris=extra_plains
+                )
+                _write_conv_db_blob(tmp_db, new_blob)
+                staged_dbs[cid] = tmp_db
+
+                srow = {k: _decode_cell(v) for k, v in entry["summary_row"].items()}
+                srow["workspace_uris"] = json.dumps(all_encoded_uris)
+                srow["project_id"] = target.id
+                if srow.get("raw_summary"):
+                    new_raw = rewrite_raw_summary(
+                        srow["raw_summary"],
+                        uri_plain,
+                        uri_encoded,
+                        target.id,
+                        extra_plain_uris=extra_plains,
+                        strict_fingerprint=True,
+                    )
+                    srow["raw_summary"] = new_raw
+                    hub_updates[cid] = new_raw
+                staged_srows[cid] = srow
+
+            prepared_hub_bytes: bytes | None = None
+            if hub_updates:
+                old_pb = paths.hub_summaries_pb.read_bytes() if paths.hub_summaries_pb.exists() else b""
+                prepared_hub_bytes = upsert_agyhub_summaries(old_pb, hub_updates)
+
+            # Phase 2: Create snapshot (including planned new project files as non-existent) and commit
+            conv_ids = [e["conversation_id"] for e in entries]
+            planned_proj_files = [pfile for (_, _, pfile) in planned_new_projects.values()]
+            src_dev = manifest.get("source_device") or "bundle"
+            snapshot = create_snapshot(
+                paths,
+                action=f"import_{len(conv_ids)}_from_{src_dev}",
+                conversation_ids=conv_ids,
+                extra_files=planned_proj_files,
+                include_brain=True,
+                details=f"来源: {src_dev} · 导入 {len(conv_ids)} 条对话",
+            )
+
+            created_projects: list[dict[str, Any]] = []
+            remapped_report: list[dict[str, str]] = []
+
             try:
-                local_sum_cols = [
-                    r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()
-                ]
-                local_fts_cols = [
-                    r[1] for r in con.execute("PRAGMA table_info(conversations_fts)").fetchall()
-                ]
+                for pinfo, proj_payload, pfile in planned_new_projects.values():
+                    paths.projects_dir.mkdir(parents=True, exist_ok=True)
+                    _atomic_write_bytes(
+                        pfile,
+                        (json.dumps(proj_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                    )
+                    created_projects.append(pinfo.to_dict())
 
-                with con:
-                    for entry in entries:
-                        cid = entry["conversation_id"]
-                        target = resolved_targets[cid]
-                        uri_plain, uri_encoded = windows_path_to_uris(target.local_path)
+                con = sqlite3.connect(str(paths.summaries_db))
+                try:
+                    local_sum_cols = [
+                        r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+                    ]
+                    local_fts_cols = [
+                        r[1] for r in con.execute("PRAGMA table_info(conversations_fts)").fetchall()
+                    ]
 
-                        # 1. Conversation DB
-                        db_member = f"conversations/{cid}.db"
-                        if db_member not in zf.namelist():
-                            raise StoreError(f"导入包缺少文件: {db_member}")
-                        tmp_db = tmp_root / f"{cid}.db"
-                        tmp_db.write_bytes(zf.read(db_member))
-                        _rewrite_single_conv_db(tmp_db, uri_plain, uri_encoded, target.id)
+                    with con:
+                        for entry in entries:
+                            cid = entry["conversation_id"]
+                            target = resolved_targets[cid]
 
-                        dst_db = paths.conversation_db(cid)
-                        dst_db.parent.mkdir(parents=True, exist_ok=True)
-                        _remove_wal_sidecars(dst_db)
-                        shutil.copy2(tmp_db, dst_db)
+                            # 1. Live conversation DB
+                            dst_db = paths.conversation_db(cid)
+                            dst_db.parent.mkdir(parents=True, exist_ok=True)
+                            _remove_wal_sidecars(dst_db)
+                            shutil.copy2(staged_dbs[cid], dst_db)
 
-                        # 2. Annotation
-                        ann_member = f"annotations/{cid}.pbtxt"
-                        if ann_member in zf.namelist():
-                            _atomic_write_bytes(paths.annotation_file(cid), zf.read(ann_member))
+                            # 2. Annotation
+                            ann_member = f"annotations/{cid}.pbtxt"
+                            if ann_member in zf.namelist():
+                                _atomic_write_bytes(paths.annotation_file(cid), zf.read(ann_member))
 
-                        # 3. Brain directory
-                        brain_prefix = f"brain/{cid}/"
-                        brain_members = [
-                            m for m in zf.namelist() if m.startswith(brain_prefix) and not m.endswith("/")
-                        ]
-                        dst_brain = paths.brain_conv_dir(cid)
-                        if brain_members:
-                            tmp_brain = tmp_root / f"brain_{cid}"
-                            tmp_brain.mkdir(parents=True, exist_ok=True)
-                            for m in brain_members:
-                                rel = m[len(brain_prefix) :]
-                                out_file = tmp_brain / rel
-                                out_file.parent.mkdir(parents=True, exist_ok=True)
-                                out_file.write_bytes(zf.read(m))
-                            if dst_brain.exists():
-                                shutil.rmtree(dst_brain)
-                            dst_brain.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copytree(tmp_brain, dst_brain)
+                            # 3. Brain directory
+                            brain_prefix = f"brain/{cid}/"
+                            brain_members = [
+                                m for m in zf.namelist() if m.startswith(brain_prefix) and not m.endswith("/")
+                            ]
+                            dst_brain = paths.brain_conv_dir(cid)
+                            if brain_members:
+                                tmp_brain = tmp_root / f"brain_{cid}"
+                                tmp_brain.mkdir(parents=True, exist_ok=True)
+                                for m in brain_members:
+                                    rel = m[len(brain_prefix) :]
+                                    out_file = tmp_brain / rel
+                                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                                    out_file.write_bytes(zf.read(m))
+                                if dst_brain.exists():
+                                    shutil.rmtree(dst_brain)
+                                dst_brain.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copytree(tmp_brain, dst_brain)
 
-                        # 4. conversation_summaries row
-                        srow = {k: _decode_cell(v) for k, v in entry["summary_row"].items()}
-                        srow["workspace_uris"] = json.dumps([uri_encoded])
-                        srow["project_id"] = target.id
-                        if srow.get("raw_summary"):
-                            new_raw = rewrite_raw_summary(
-                                srow["raw_summary"],
-                                uri_plain,
-                                uri_encoded,
-                                target.id,
-                                strict_fingerprint=True,
+                            # 4. conversation_summaries row
+                            srow = staged_srows[cid]
+                            insert_cols = [c for c in local_sum_cols if c in srow]
+                            col_sql = ", ".join(f'"{c}"' for c in insert_cols)
+                            ph_sql = ", ".join("?" for _ in insert_cols)
+                            con.execute(
+                                f"INSERT OR REPLACE INTO conversation_summaries ({col_sql}) VALUES ({ph_sql})",
+                                [srow[c] for c in insert_cols],
                             )
-                            srow["raw_summary"] = new_raw
-                            hub_updates[cid] = new_raw
 
-                        insert_cols = [c for c in local_sum_cols if c in srow]
-                        col_sql = ", ".join(f'"{c}"' for c in insert_cols)
-                        ph_sql = ", ".join("?" for _ in insert_cols)
-                        con.execute(
-                            f"INSERT OR REPLACE INTO conversation_summaries ({col_sql}) VALUES ({ph_sql})",
-                            [srow[c] for c in insert_cols],
-                        )
+                            # 5. conversations_fts rows
+                            con.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (cid,))
+                            fts_entries = entry.get("fts_rows") or []
+                            if fts_entries:
+                                f_col_sql = ", ".join(f'"{c}"' for c in local_fts_cols)
+                                f_ph_sql = ", ".join("?" for _ in local_fts_cols)
+                                for fraw in fts_entries:
+                                    fd = {k: _decode_cell(v) for k, v in fraw.items()}
+                                    if int(fd.get("chunk_index", 0)) == -1:
+                                        fd["workspace"] = target.folder_name
+                                        fd["project"] = target.name
+                                    con.execute(
+                                        f"INSERT INTO conversations_fts ({f_col_sql}) VALUES ({f_ph_sql})",
+                                        [fd.get(c, "") for c in local_fts_cols],
+                                    )
 
-                        # 5. conversations_fts rows
-                        con.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (cid,))
-                        fts_entries = entry.get("fts_rows") or []
-                        if fts_entries:
-                            f_col_sql = ", ".join(f'"{c}"' for c in local_fts_cols)
-                            f_ph_sql = ", ".join("?" for _ in local_fts_cols)
-                            for fraw in fts_entries:
-                                fd = {k: _decode_cell(v) for k, v in fraw.items()}
-                                if int(fd.get("chunk_index", 0)) == -1:
-                                    fd["workspace"] = target.folder_name
-                                    fd["project"] = target.name
+                            # 6. conversation_parents
+                            for pr in entry.get("parent_rows") or []:
                                 con.execute(
-                                    f"INSERT INTO conversations_fts ({f_col_sql}) VALUES ({f_ph_sql})",
-                                    [fd.get(c, "") for c in local_fts_cols],
+                                    "INSERT OR REPLACE INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
+                                    (pr["conversation_id"], pr["parent_id"]),
                                 )
 
-                        # 6. conversation_parents
-                        for pr in entry.get("parent_rows") or []:
-                            con.execute(
-                                "INSERT OR REPLACE INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
-                                (pr["conversation_id"], pr["parent_id"]),
+                            remapped_report.append(
+                                {
+                                    "conversation_id": cid,
+                                    "title": entry.get("title", ""),
+                                    "source_project_id": entry.get("source_project_id", ""),
+                                    "target_project_id": target.id,
+                                    "target_project_name": target.name,
+                                    "target_local_path": target.local_path,
+                                }
                             )
+                    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    con.close()
 
-                        remapped_report.append(
-                            {
-                                "conversation_id": cid,
-                                "title": entry.get("title", ""),
-                                "source_project_id": entry.get("source_project_id", ""),
-                                "target_project_id": target.id,
-                                "target_project_name": target.name,
-                                "target_local_path": target.local_path,
-                            }
-                        )
-                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            finally:
-                con.close()
-
-        # 7. agyhub_summaries_proto.pb
-        if hub_updates:
-            old_pb = paths.hub_summaries_pb.read_bytes() if paths.hub_summaries_pb.exists() else b""
-            new_pb = upsert_agyhub_summaries(old_pb, hub_updates)
-            _atomic_write_bytes(paths.hub_summaries_pb, new_pb)
+                # 7. agyhub_summaries_proto.pb
+                if prepared_hub_bytes is not None:
+                    _atomic_write_bytes(paths.hub_summaries_pb, prepared_hub_bytes)
+            except Exception as exc:
+                try:
+                    restore_snapshot(
+                        paths,
+                        snapshot["snapshot_id"],
+                        mode="full",
+                        create_safety_backup=False,
+                        skip_process_check=True,
+                    )
+                except Exception as rb_exc:
+                    raise StoreError(
+                        f"导入写入失败（{exc}），且自动回滚失败（{rb_exc}）。请手动使用快照 {snapshot['snapshot_id']} 恢复。"
+                    ) from exc
+                raise StoreError(
+                    f"导入写入中途失败，已自动回滚至操作前状态（快照 {snapshot['snapshot_id']}）: {exc}"
+                ) from exc
 
     return {
         "imported_ids": conv_ids,

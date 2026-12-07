@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import mimetypes
+import secrets
 import socket
 import sys
 import tempfile
@@ -32,6 +34,7 @@ from .safety import (
     SafetyError,
     detect_running_antigravity_processes,
     list_snapshots,
+    preview_rollback,
     restore_snapshot,
     validate_summaries_schema,
 )
@@ -82,6 +85,7 @@ class AgySyncApp:
         self.device_name = device_name or socket.gethostname()
         self.skip_process_check = skip_process_check
         self.pin_auth = PinAuthManager(initial_pin=initial_pin)
+        self.local_csrf_token = secrets.token_urlsafe(32)
         self.enable_discovery = enable_discovery
         self.discovery = (
             LanDiscovery(self.device_id, self.device_name, self.http_port, self.discovery_port)
@@ -102,7 +106,19 @@ class AgySyncApp:
             self.discovery.stop()
 
     def get_antigravity_status(self) -> dict[str, Any]:
-        running = [] if self.skip_process_check else detect_running_antigravity_processes()
+        process_check_error = ""
+        if self.skip_process_check:
+            running = []
+            antigravity_running = False
+        else:
+            try:
+                running = detect_running_antigravity_processes()
+                antigravity_running = bool(running)
+            except SafetyError as exc:
+                # Fail-closed: treat unknown process status as blocked
+                running = []
+                antigravity_running = True
+                process_check_error = str(exc)
         schema_ok = True
         schema_error = ""
         try:
@@ -111,8 +127,9 @@ class AgySyncApp:
             schema_ok = False
             schema_error = str(exc)
         return {
-            "antigravity_running": bool(running),
+            "antigravity_running": antigravity_running,
             "running_processes": [{"name": p.name, "pid": p.pid} for p in running],
+            "process_check_error": process_check_error,
             "schema_ok": schema_ok,
             "schema_error": schema_error,
         }
@@ -186,10 +203,63 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
+        def _allowed_local_hosts(self) -> set[str]:
+            p = app.http_port
+            return {
+                f"127.0.0.1:{p}",
+                f"localhost:{p}",
+                f"[::1]:{p}",
+                "127.0.0.1",
+                "localhost",
+                "[::1]",
+            }
+
         def _require_loopback(self) -> bool:
             if not self._is_loopback():
                 self._send_json(
                     {"error": "本地管理界面仅允许本机 (127.0.0.1) 访问。"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return False
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host and host not in self._allowed_local_hosts():
+                self._send_json(
+                    {"error": f"非法的本地 Host 头（防 DNS Rebinding 保护）: {host}"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return False
+            return True
+
+        def _require_local_csrf(self, *, expect_content_types: tuple[str, ...]) -> bool:
+            """Protect local /api/* POST endpoints from cross-origin browser requests and DNS rebinding."""
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin:
+                allowed_origins = {
+                    f"http://127.0.0.1:{app.http_port}",
+                    f"http://localhost:{app.http_port}",
+                    f"http://[::1]:{app.http_port}",
+                }
+                if origin not in allowed_origins:
+                    self._send_json(
+                        {"error": f"拒绝跨源请求 Origin: {origin}"},
+                        status=HTTPStatus.FORBIDDEN,
+                    )
+                    return False
+
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype not in expect_content_types:
+                self._send_json(
+                    {
+                        "error": f"不支持的 Content-Type: {ctype or '(空)'}，要求 {', '.join(expect_content_types)}"
+                    },
+                    status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
+                return False
+
+            csrf = (self.headers.get("X-AGY-CSRF") or "").strip()
+            if not csrf or not hmac.compare_digest(csrf, app.local_csrf_token):
+                self._send_json(
+                    {"error": "缺少或无效的本地 CSRF 校验令牌，请刷新本地控制台页面后重试。"},
                     status=HTTPStatus.FORBIDDEN,
                 )
                 return False
@@ -334,7 +404,15 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     ctype, _ = mimetypes.guess_type(str(static_file))
                     if ctype and ctype.startswith("text/") or ctype in ("application/javascript",):
                         ctype = f"{ctype}; charset=utf-8"
-                    self._send_bytes(static_file.read_bytes(), ctype or "application/octet-stream")
+                    raw_static = static_file.read_bytes()
+                    if rel == "index.html":
+                        html_text = raw_static.decode("utf-8").replace(
+                            "<head>",
+                            f'<head>\n  <meta name="agy-csrf" content="{app.local_csrf_token}" />',
+                            1,
+                        )
+                        raw_static = html_text.encode("utf-8")
+                    self._send_bytes(raw_static, ctype or "application/octet-stream")
                     return
 
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
@@ -409,6 +487,14 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
 
                 # ---- Local-only control API ----
                 if not self._require_loopback():
+                    return
+
+                expected_ctypes = (
+                    ("application/zip", "application/octet-stream")
+                    if path == "/api/import/inspect"
+                    else ("application/json",)
+                )
+                if not self._require_local_csrf(expect_content_types=expected_ctypes):
                     return
 
                 if path == "/api/pin/rotate":
@@ -488,13 +574,22 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     self._send_json(res)
                     return
 
+                if path == "/api/snapshots/preview":
+                    body = self._read_json()
+                    snap_id = str(body.get("snapshot_id") or "")
+                    self._send_json(preview_rollback(app.paths, snap_id))
+                    return
+
                 if path == "/api/snapshots/rollback":
                     body = self._read_json()
                     snap_id = str(body.get("snapshot_id") or "")
+                    mode = str(body.get("mode") or "surgical")
                     with app._write_lock:
                         res = restore_snapshot(
                             app.paths,
                             snap_id,
+                            mode=mode,
+                            create_safety_backup=True,
                             skip_process_check=app.skip_process_check,
                         )
                     self._send_json(res)
