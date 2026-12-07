@@ -1,15 +1,27 @@
 const state = {
   status: null,
+  moveViewMode: "grouped", // "grouped" | "flat"
+  moveCollapsedGroups: new Set(),
   moveSelected: new Set(),
+  // Session browser
+  sessViewMode: "grouped",
+  sessCollapsedGroups: new Set(),
+  sessActiveId: null,
+  sessDetail: null,
+  sessPane: "timeline", // "timeline" | "artifacts"
+  sessActiveArtifact: null,
+  sessFtsMap: null, // Map<conv_id, snippet> when search active
+  // Archive
   expSelected: new Set(),
-  lanPeer: null,
-  lanDiff: [],
-  lanFilter: "all",
-  lanSelected: new Set(),
   impUploadId: null,
   impItems: [],
   impSelected: new Set(),
   impOverrides: {},
+  // LAN sync
+  lanPeer: null,
+  lanDiff: [],
+  lanFilter: "all",
+  lanSelected: new Set(),
 };
 
 const DIFF_LABELS = {
@@ -52,6 +64,15 @@ function toast(msg, type = "ok") {
   setTimeout(() => el.remove(), 4800);
 }
 
+async function copyText(text, label = "内容") {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`已复制${label}`);
+  } catch {
+    toast("复制失败，请手动选中复制", "err");
+  }
+}
+
 async function apiJson(url, opts = {}) {
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
@@ -64,6 +85,121 @@ async function apiJson(url, opts = {}) {
   return data;
 }
 
+function switchTab(tabName) {
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.classList.toggle("active", t.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === `tab-${tabName}`);
+  });
+}
+
+// ---------- Lightweight Safe Markdown Renderer ----------
+function renderMarkdown(md, highlightTerm = "") {
+  if (!md) return "";
+  const codeBlocks = [];
+  let text = String(md).replace(/\r\n/g, "\n");
+  text = text.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`<pre><code class="lang-${esc(lang)}">${esc(code.replace(/\n$/, ""))}</code></pre>`);
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+
+  const lines = text.split("\n");
+  const out = [];
+  let inUl = false;
+  let inOl = false;
+
+  const closeLists = () => {
+    if (inUl) { out.push("</ul>"); inUl = false; }
+    if (inOl) { out.push("</ol>"); inOl = false; }
+  };
+
+  const inlineFmt = (s) => {
+    let r = esc(s);
+    r = r.replace(/`([^`]+)`/g, "<code>$1</code>");
+    r = r.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    r = r.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    r = r.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    r = r.replace(/\[([^\]]+)\]\((file:\/\/[^)]+)\)/g, '<code>$1</code>');
+    if (highlightTerm) {
+      const re = new RegExp(`(${highlightTerm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi");
+      r = r.replace(re, "<mark>$1</mark>");
+    }
+    return r;
+  };
+
+  for (const line of lines) {
+    const cbMatch = line.trim().match(/^@@CODEBLOCK_(\d+)@@$/);
+    if (cbMatch) {
+      closeLists();
+      out.push(codeBlocks[Number(cbMatch[1])]);
+      continue;
+    }
+    if (/^---+$/.test(line.trim())) {
+      closeLists();
+      out.push("<hr />");
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      closeLists();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${inlineFmt(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+    const bqMatch = line.match(/^>\s?(.*)$/);
+    if (bqMatch) {
+      closeLists();
+      out.push(`<blockquote>${inlineFmt(bqMatch[1])}</blockquote>`);
+      continue;
+    }
+    const ulMatch = line.match(/^\s*[-*+]\s+(.+)$/);
+    if (ulMatch) {
+      if (inOl) { out.push("</ol>"); inOl = false; }
+      if (!inUl) { out.push("<ul>"); inUl = true; }
+      out.push(`<li>${inlineFmt(ulMatch[1])}</li>`);
+      continue;
+    }
+    const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (inUl) { out.push("</ul>"); inUl = false; }
+      if (!inOl) { out.push("<ol>"); inOl = true; }
+      out.push(`<li>${inlineFmt(olMatch[1])}</li>`);
+      continue;
+    }
+    if (!line.trim()) {
+      closeLists();
+      continue;
+    }
+    closeLists();
+    out.push(`<p>${inlineFmt(line)}</p>`);
+  }
+  closeLists();
+  return out.join("\n").replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[Number(idx)] || "");
+}
+
+function groupConversationsByWorkspace(convs) {
+  const groups = new Map();
+  for (const c of convs) {
+    const key = c.project_id || c.local_path || "__unbound__";
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        project_id: c.project_id || "",
+        project_name: c.project_name || "未绑定工作区",
+        local_path: c.local_path || "",
+        items: [],
+        totalSize: 0,
+      });
+    }
+    const g = groups.get(key);
+    g.items.push(c);
+    g.totalSize += (c.db_size || 0) + (c.brain_size || 0);
+  }
+  return [...groups.values()].sort((a, b) => a.project_name.localeCompare(b.project_name));
+}
+
 // ---------- Load & Render Local Status ----------
 async function refreshStatus() {
   try {
@@ -71,7 +207,8 @@ async function refreshStatus() {
     state.status = data;
     renderHeader(data);
     renderProjectSelectors(data.projects);
-    renderMoveTable();
+    renderMoveView();
+    renderSessionList();
     renderExportTable();
     renderPeersDropdown(data.peers);
     renderSnapshots(data.snapshots);
@@ -116,24 +253,27 @@ function renderHeader(data) {
 function renderProjectSelectors(projects) {
   const filterSel = document.getElementById("moveFilterProject");
   const targetSel = document.getElementById("moveTargetProject");
+  const sessFilterSel = document.getElementById("sessFilterProject");
   const prevFilter = filterSel.value;
   const prevTarget = targetSel.value;
+  const prevSess = sessFilterSel.value;
 
   filterSel.innerHTML = `<option value="">全部工作区 (${projects.length})</option>`;
   targetSel.innerHTML = `<option value="">-- 请选择目标工作区 --</option>`;
+  sessFilterSel.innerHTML = `<option value="">全部工作区 (${projects.length})</option>`;
 
   for (const p of projects) {
     const label = `${p.name} (${p.local_path})${p.exists_on_disk ? "" : " [目录不存在]"}`;
-    const opt1 = new Option(label, p.id);
-    const opt2 = new Option(label, p.id);
-    filterSel.add(opt1);
-    targetSel.add(opt2);
+    filterSel.add(new Option(label, p.id));
+    targetSel.add(new Option(label, p.id));
+    sessFilterSel.add(new Option(`${p.name}`, p.id));
   }
   filterSel.value = prevFilter;
   targetSel.value = prevTarget;
+  sessFilterSel.value = prevSess;
 }
 
-// ---------- Tab 1: Workspace Move ----------
+// ---------- Tab 1: Workspace Move (Flat & Grouped + Smart Button) ----------
 function getFilteredMoveConvs() {
   const convs = (state.status?.conversations || []).filter((c) => !c.parent_conversation_id);
   const projId = document.getElementById("moveFilterProject").value;
@@ -147,60 +287,474 @@ function getFilteredMoveConvs() {
   });
 }
 
-function renderMoveTable() {
-  const list = getFilteredMoveConvs();
-  const tbody = document.getElementById("moveTableBody");
-  if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">没有匹配的本地对话</td></tr>`;
-  } else {
-    tbody.innerHTML = list
-      .map((c) => {
-        const checked = state.moveSelected.has(c.conversation_id) ? "checked" : "";
-        const tags = [
-          c.pinned ? `<span class="tag-mini">置顶</span>` : "",
-          c.archived ? `<span class="tag-mini">归档</span>` : "",
-          c.child_ids?.length ? `<span class="tag-mini">+${c.child_ids.length} 子对话</span>` : "",
-        ].join("");
-        return `
-          <tr>
-            <td class="col-check"><input type="checkbox" class="move-cb" data-id="${esc(c.conversation_id)}" ${checked} /></td>
-            <td>
-              <div class="conv-title">${esc(c.title)}${tags}</div>
-              <div class="conv-id">${esc(c.conversation_id)}</div>
-            </td>
-            <td>
-              <span class="ws-badge">${esc(c.project_name)}</span>
-              <div class="ws-path">${esc(c.local_path)}</div>
-            </td>
-            <td class="col-num">${c.step_count}</td>
-            <td class="col-size">${fmtSize((c.db_size || 0) + (c.brain_size || 0))}</td>
-            <td class="col-time">${fmtTime(c.last_modified_time)}</td>
-          </tr>
-        `;
-      })
-      .join("");
-  }
+function buildMoveRowHtml(c, showWorkspaceCol) {
+  const checked = state.moveSelected.has(c.conversation_id) ? "checked" : "";
+  const tags = [
+    c.pinned ? `<span class="tag-mini">置顶</span>` : "",
+    c.archived ? `<span class="tag-mini">归档</span>` : "",
+    c.child_ids?.length ? `<span class="tag-mini">+${c.child_ids.length} 子对话</span>` : "",
+  ].join("");
+  const wsTd = showWorkspaceCol
+    ? `<td><span class="ws-badge">${esc(c.project_name)}</span><div class="ws-path">${esc(c.local_path)}</div></td>`
+    : "";
+  return `
+    <tr>
+      <td class="col-check"><input type="checkbox" class="move-cb" data-id="${esc(c.conversation_id)}" ${checked} /></td>
+      <td>
+        <div class="conv-title">${esc(c.title)}${tags}</div>
+        <div class="conv-id">${esc(c.conversation_id)}</div>
+      </td>
+      ${wsTd}
+      <td class="col-num">${c.step_count}</td>
+      <td class="col-size">${fmtSize((c.db_size || 0) + (c.brain_size || 0))}</td>
+      <td class="col-time">${fmtTime(c.last_modified_time)}</td>
+      <td class="col-action"><button class="btn btn-secondary btn-xs btn-inspect-conv" data-id="${esc(c.conversation_id)}">查看</button></td>
+    </tr>
+  `;
+}
 
-  tbody.querySelectorAll(".move-cb").forEach((cb) => {
+function bindMoveRowHandlers(container) {
+  container.querySelectorAll(".move-cb").forEach((cb) => {
     cb.addEventListener("change", (e) => {
       const id = e.target.dataset.id;
       if (e.target.checked) state.moveSelected.add(id);
       else state.moveSelected.delete(id);
       updateMoveButtons();
+      syncGroupCheckboxes();
     });
   });
+  container.querySelectorAll(".btn-inspect-conv").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      const id = e.target.dataset.id;
+      switchTab("sessions");
+      openSessionDetail(id);
+    });
+  });
+}
+
+function syncGroupCheckboxes() {
+  document.querySelectorAll(".ws-group-cb").forEach((gcb) => {
+    const ids = (gcb.dataset.ids || "").split(",").filter(Boolean);
+    const sel = ids.filter((id) => state.moveSelected.has(id)).length;
+    gcb.checked = ids.length > 0 && sel === ids.length;
+    gcb.indeterminate = sel > 0 && sel < ids.length;
+  });
+}
+
+function renderMoveView() {
+  const list = getFilteredMoveConvs();
+  const flatWrap = document.getElementById("moveFlatWrap");
+  const groupedWrap = document.getElementById("moveGroupedWrap");
+
+  if (state.moveViewMode === "flat") {
+    flatWrap.classList.remove("hidden");
+    groupedWrap.classList.add("hidden");
+    const tbody = document.getElementById("moveTableBody");
+    tbody.innerHTML = list.length
+      ? list.map((c) => buildMoveRowHtml(c, true)).join("")
+      : `<tr><td colspan="7" class="empty-cell">没有匹配的本地对话</td></tr>`;
+    bindMoveRowHandlers(tbody);
+  } else {
+    flatWrap.classList.add("hidden");
+    groupedWrap.classList.remove("hidden");
+    const groups = groupConversationsByWorkspace(list);
+    if (!groups.length) {
+      groupedWrap.innerHTML = `<div class="card empty-cell">没有匹配的本地对话</div>`;
+    } else {
+      groupedWrap.innerHTML = groups
+        .map((g) => {
+          const collapsed = state.moveCollapsedGroups.has(g.key);
+          const idsAttr = g.items.map((x) => x.conversation_id).join(",");
+          const rowsHtml = collapsed
+            ? ""
+            : `
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="col-check"></th>
+                    <th>对话标题</th>
+                    <th class="col-num">步骤数</th>
+                    <th class="col-size">大小</th>
+                    <th class="col-time">最后修改</th>
+                    <th class="col-action">浏览</th>
+                  </tr>
+                </thead>
+                <tbody>${g.items.map((c) => buildMoveRowHtml(c, false)).join("")}</tbody>
+              </table>
+            `;
+          return `
+            <div class="ws-group-card">
+              <div class="ws-group-header ${collapsed ? "collapsed" : ""}">
+                <div class="ws-group-left">
+                  <input type="checkbox" class="ws-group-cb" data-ids="${esc(idsAttr)}" title="全选此工作区对话" />
+                  <button class="ws-group-toggle" data-gkey="${esc(g.key)}">${collapsed ? "▸" : "▾"}</button>
+                  <span class="ws-group-title" data-gkey="${esc(g.key)}">${esc(g.project_name)}</span>
+                  <span class="ws-group-path">${esc(g.local_path)}</span>
+                </div>
+                <div class="ws-group-meta">
+                  <span>${g.items.length} 条对话</span>
+                  <span>${fmtSize(g.totalSize)}</span>
+                </div>
+              </div>
+              ${rowsHtml}
+            </div>
+          `;
+        })
+        .join("");
+
+      groupedWrap.querySelectorAll(".ws-group-toggle, .ws-group-title").forEach((el) => {
+        el.addEventListener("click", () => {
+          const key = el.dataset.gkey;
+          if (state.moveCollapsedGroups.has(key)) state.moveCollapsedGroups.delete(key);
+          else state.moveCollapsedGroups.add(key);
+          renderMoveView();
+        });
+      });
+
+      groupedWrap.querySelectorAll(".ws-group-cb").forEach((gcb) => {
+        gcb.addEventListener("change", (e) => {
+          const ids = (e.target.dataset.ids || "").split(",").filter(Boolean);
+          ids.forEach((id) => {
+            if (e.target.checked) state.moveSelected.add(id);
+            else state.moveSelected.delete(id);
+          });
+          renderMoveView();
+        });
+      });
+
+      bindMoveRowHandlers(groupedWrap);
+      syncGroupCheckboxes();
+    }
+  }
   updateMoveButtons();
 }
 
 function updateMoveButtons() {
-  const count = state.moveSelected.size;
-  document.getElementById("moveSelectedCount").textContent = `已选 ${count} 条`;
-  const target = document.getElementById("moveTargetProject").value;
+  const selectedIds = [...state.moveSelected];
+  const convById = Object.fromEntries(
+    (state.status?.conversations || []).map((c) => [c.conversation_id, c])
+  );
+  const targetId = document.getElementById("moveTargetProject").value;
   const blocked = Boolean(state.status?.antigravity_running);
-  document.getElementById("btnDoMove").disabled = blocked || count === 0 || !target;
+
+  document.getElementById("moveSelectedCount").textContent = `已选 ${selectedIds.length} 条`;
+
+  const btn = document.getElementById("btnDoMove");
+  const hint = document.getElementById("moveHintBadge");
+
+  if (!selectedIds.length || !targetId) {
+    btn.disabled = true;
+    btn.textContent = "移动到目标工作区";
+    hint.classList.add("hidden");
+    return;
+  }
+
+  const movable = selectedIds.filter((id) => convById[id]?.project_id !== targetId);
+  const sameCount = selectedIds.length - movable.length;
+
+  if (movable.length === 0) {
+    // Target workspace is identical to all selected conversations' current workspace -> disable button!
+    btn.disabled = true;
+    btn.textContent = "移动到目标工作区";
+    hint.textContent = "所选对话均已在目标工作区";
+    hint.classList.remove("hidden");
+    return;
+  }
+
+  btn.disabled = blocked;
+  if (sameCount > 0) {
+    btn.textContent = `移动到目标工作区 (${movable.length})`;
+    hint.textContent = `将自动跳过 ${sameCount} 条同区对话`;
+    hint.classList.remove("hidden");
+  } else {
+    btn.textContent = `移动到目标工作区 (${movable.length})`;
+    hint.classList.add("hidden");
+  }
 }
 
-// ---------- Tab 2: LAN Sync ----------
+// ---------- Tab 2: CC Switch-style Session Browser ----------
+function getFilteredSessions() {
+  const all = (state.status?.conversations || []).filter((c) => !c.parent_conversation_id);
+  const projId = document.getElementById("sessFilterProject").value;
+  const q = document.getElementById("sessSearch").value.trim().toLowerCase();
+
+  return all.filter((c) => {
+    if (projId && c.project_id !== projId) return false;
+    if (!q) return true;
+    if (state.sessFtsMap && state.sessFtsMap.has(c.conversation_id)) return true;
+    return (
+      c.title.toLowerCase().includes(q) ||
+      c.conversation_id.toLowerCase().includes(q) ||
+      c.project_name.toLowerCase().includes(q)
+    );
+  });
+}
+
+function buildSessItemHtml(c) {
+  const active = state.sessActiveId === c.conversation_id ? "active" : "";
+  const snip = state.sessFtsMap?.get(c.conversation_id) || "";
+  return `
+    <div class="sess-item ${active}" data-id="${esc(c.conversation_id)}">
+      <div class="sess-item-title">${esc(c.title)}</div>
+      <div class="sess-item-meta">
+        <span>${esc(c.project_name)} · ${c.step_count} 步</span>
+        <span>${fmtTime(c.last_modified_time)}</span>
+      </div>
+      ${snip ? `<div class="sess-snippet">${esc(snip)}</div>` : ""}
+    </div>
+  `;
+}
+
+function renderSessionList() {
+  const list = getFilteredSessions();
+  const wrap = document.getElementById("sessListWrap");
+  const q = document.getElementById("sessSearch").value.trim();
+  document.getElementById("sessCountBar").textContent = q
+    ? `匹配 ${list.length} 条会话（含 FTS5 全文检索）`
+    : `共 ${list.length} 条会话`;
+
+  if (!list.length) {
+    wrap.innerHTML = `<div class="empty-cell">没有匹配的会话</div>`;
+    return;
+  }
+
+  if (state.sessViewMode === "flat") {
+    wrap.innerHTML = list.map(buildSessItemHtml).join("");
+  } else {
+    const groups = groupConversationsByWorkspace(list);
+    wrap.innerHTML = groups
+      .map((g) => {
+        const collapsed = state.sessCollapsedGroups.has(g.key);
+        return `
+          <div class="sess-group">
+            <div class="sess-group-title" data-gkey="${esc(g.key)}">
+              <span>${collapsed ? "▸" : "▾"} ${esc(g.project_name)}</span>
+              <span class="muted">${g.items.length}</span>
+            </div>
+            ${collapsed ? "" : g.items.map(buildSessItemHtml).join("")}
+          </div>
+        `;
+      })
+      .join("");
+
+    wrap.querySelectorAll(".sess-group-title").forEach((el) => {
+      el.addEventListener("click", () => {
+        const k = el.dataset.gkey;
+        if (state.sessCollapsedGroups.has(k)) state.sessCollapsedGroups.delete(k);
+        else state.sessCollapsedGroups.add(k);
+        renderSessionList();
+      });
+    });
+  }
+
+  wrap.querySelectorAll(".sess-item").forEach((el) => {
+    el.addEventListener("click", () => openSessionDetail(el.dataset.id));
+  });
+}
+
+async function openSessionDetail(convId) {
+  state.sessActiveId = convId;
+  state.sessPane = "timeline";
+  state.sessActiveArtifact = null;
+  renderSessionList();
+
+  document.getElementById("sessEmptyState").classList.add("hidden");
+  document.getElementById("sessDetailContent").classList.remove("hidden");
+  document.getElementById("sessTimelinePane").innerHTML = `<div class="empty-cell">正在加载对话记录...</div>`;
+
+  try {
+    const detail = await apiJson(`/api/conversations/detail?id=${encodeURIComponent(convId)}`);
+    state.sessDetail = detail;
+    renderSessionDetail();
+  } catch (err) {
+    document.getElementById("sessTimelinePane").innerHTML = `<div class="empty-cell">加载失败：${esc(err.message)}</div>`;
+    toast(err.message, "err");
+  }
+}
+
+function renderSessionDetail() {
+  const d = state.sessDetail;
+  if (!d) return;
+  const c = d.conversation;
+  const st = d.stats;
+
+  document.getElementById("sessDetailTitle").textContent = c.title || "(无标题对话)";
+  document.getElementById("sessMetaProject").textContent = c.project_name || "未绑定";
+  document.getElementById("sessMetaPath").textContent = c.local_path || "-";
+  document.getElementById("sessMetaId").textContent = c.conversation_id;
+
+  const modelTxt = st.models?.length ? ` · 模型: ${st.models.join(", ")}` : "";
+  const tokTxt =
+    st.total_input_tokens || st.total_output_tokens
+      ? ` · Tokens: 入 ${(st.total_input_tokens / 1000).toFixed(1)}k / 出 ${(st.total_output_tokens / 1000).toFixed(1)}k`
+      : "";
+  document.getElementById("sessMetaStats").textContent =
+    `${st.user_turns} 轮提问 · ${st.tool_calls_count} 次工具调用${modelTxt}${tokTxt}`;
+
+  document.getElementById("sessArtifactCount").textContent = String((d.artifacts || []).length);
+
+  // Pane switch buttons
+  document.querySelectorAll("#sessPaneSwitch .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.pane === state.sessPane);
+  });
+  const isTimeline = state.sessPane === "timeline";
+  document.getElementById("sessTimelinePane").classList.toggle("hidden", !isTimeline);
+  document.getElementById("sessTimelineToggles").classList.toggle("hidden", !isTimeline);
+  document.getElementById("sessInChatSearch").classList.toggle("hidden", !isTimeline);
+  document.getElementById("sessArtifactsPane").classList.toggle("hidden", isTimeline);
+
+  if (isTimeline) {
+    renderSessionTimeline();
+  } else {
+    renderSessionArtifacts();
+  }
+}
+
+function renderSessionTimeline() {
+  const d = state.sessDetail;
+  if (!d) return;
+  const showThinking = document.getElementById("togShowThinking").checked;
+  const showTools = document.getElementById("togShowTools").checked;
+  const showSystem = document.getElementById("togShowSystem").checked;
+  const kw = document.getElementById("sessInChatSearch").value.trim();
+  const kwLower = kw.toLowerCase();
+
+  const pane = document.getElementById("sessTimelinePane");
+  const blocks = [];
+
+  for (const m of d.messages || []) {
+    if (m.role === "system" && !showSystem) continue;
+    if (m.role === "tool" && !showTools) continue;
+    if (m.role === "assistant") {
+      const hasBody = Boolean(m.content);
+      const hasThink = showThinking && Boolean(m.thinking);
+      const hasCalls = showTools && m.tool_calls?.length > 0;
+      if (!hasBody && !hasThink && !hasCalls) continue;
+    }
+
+    if (kwLower) {
+      const haystack = [
+        m.content || "",
+        showThinking ? m.thinking || "" : "",
+        showTools ? JSON.stringify(m.tool_calls || []) : "",
+      ]
+        .join("\n")
+        .toLowerCase();
+      if (!haystack.includes(kwLower)) continue;
+    }
+
+    const roleLabel =
+      m.role === "user"
+        ? "用户"
+        : m.role === "assistant"
+        ? `助手${m.model ? ` · ${m.model}` : ""}`
+        : m.role === "tool"
+        ? "工具输出"
+        : "系统消息";
+
+    let innerHtml = "";
+    if (showThinking && m.thinking) {
+      innerHtml += `
+        <details class="msg-fold">
+          <summary>思考过程 (${m.thinking.length} 字)</summary>
+          <pre>${esc(m.thinking)}</pre>
+        </details>
+      `;
+    }
+    if (showTools && m.tool_calls?.length) {
+      const callsHtml = m.tool_calls
+        .map(
+          (tc) =>
+            `<div class="tool-call-item"><span class="tool-call-name">${esc(tc.name)}</span> ${esc(JSON.stringify(tc.args || {}))}</div>`
+        )
+        .join("");
+      innerHtml += `
+        <details class="msg-fold" open>
+          <summary>工具调用 (${m.tool_calls.length})</summary>
+          ${callsHtml}
+        </details>
+      `;
+    }
+    if (m.role === "tool") {
+      innerHtml += `
+        <details class="msg-fold">
+          <summary>点击展开工具输出${m.truncated ? "（已截断预览）" : ""}</summary>
+          <pre>${esc(m.content)}</pre>
+        </details>
+      `;
+    } else if (m.content) {
+      innerHtml += `<div class="md-body">${renderMarkdown(m.content, kw)}</div>`;
+    }
+
+    blocks.push(`
+      <article class="msg-card role-${esc(m.role)}">
+        <div class="msg-head">
+          <span class="msg-role-tag">${esc(roleLabel)}</span>
+          <span class="muted">Step #${m.step_index}${m.created_at ? ` · ${fmtTime(m.created_at)}` : ""}</span>
+        </div>
+        ${innerHtml}
+      </article>
+    `);
+  }
+
+  pane.innerHTML = blocks.length
+    ? blocks.join("")
+    : `<div class="empty-cell">当前过滤条件下没有可显示的消息</div>`;
+}
+
+function renderSessionArtifacts() {
+  const d = state.sessDetail;
+  const tabsEl = document.getElementById("sessArtifactTabs");
+  const viewerEl = document.getElementById("sessArtifactViewer");
+  const artifacts = d?.artifacts || [];
+
+  if (!artifacts.length) {
+    tabsEl.innerHTML = "";
+    viewerEl.innerHTML = `<div class="empty-cell">该对话没有保存的 Artifact 文件</div>`;
+    return;
+  }
+
+  if (!state.sessActiveArtifact || !artifacts.some((a) => a.name === state.sessActiveArtifact)) {
+    state.sessActiveArtifact = artifacts[0].name;
+  }
+
+  tabsEl.innerHTML = artifacts
+    .map(
+      (a) =>
+        `<button class="artifact-tab ${a.name === state.sessActiveArtifact ? "active" : ""}" data-name="${esc(a.name)}">${esc(a.name)} (${fmtSize(a.size)})</button>`
+    )
+    .join("");
+
+  tabsEl.querySelectorAll(".artifact-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.sessActiveArtifact = btn.dataset.name;
+      renderSessionArtifacts();
+    });
+  });
+
+  loadArtifactContent(d.conversation.conversation_id, state.sessActiveArtifact);
+}
+
+async function loadArtifactContent(convId, filename) {
+  const viewerEl = document.getElementById("sessArtifactViewer");
+  viewerEl.innerHTML = `<div class="muted">正在读取 ${esc(filename)}...</div>`;
+  try {
+    const res = await apiJson(
+      `/api/conversations/artifact?id=${encodeURIComponent(convId)}&name=${encodeURIComponent(filename)}`
+    );
+    if (res.kind === "image") {
+      viewerEl.innerHTML = `<img src="${res.data_uri}" alt="${esc(res.name)}" />`;
+    } else if (res.kind === "markdown") {
+      viewerEl.innerHTML = `<div class="md-body">${renderMarkdown(res.content)}</div>`;
+    } else {
+      viewerEl.innerHTML = `<pre style="margin:0;white-space:pre-wrap;font-family:Consolas,monospace;font-size:12.5px;">${esc(res.content)}</pre>`;
+    }
+  } catch (err) {
+    viewerEl.innerHTML = `<div class="muted">读取失败：${esc(err.message)}</div>`;
+  }
+}
+
+// ---------- Tab 3: LAN Sync ----------
 function renderPeersDropdown(peers) {
   const sel = document.getElementById("lanPeerSelect");
   const prev = sel.value;
@@ -371,7 +925,7 @@ async function doLanTransfer(direction) {
   }
 }
 
-// ---------- Tab 3: Offline Archive ----------
+// ---------- Tab 4: Offline Archive ----------
 function renderExportTable() {
   const q = document.getElementById("expSearch").value.trim().toLowerCase();
   const convs = (state.status?.conversations || [])
@@ -468,7 +1022,7 @@ function updateArchiveButtons() {
     blocked || !state.impUploadId || state.impSelected.size === 0;
 }
 
-// ---------- Tab 4: Snapshots ----------
+// ---------- Tab 5: Snapshots ----------
 function renderSnapshots(snapshots) {
   const tbody = document.getElementById("snapTableBody");
   if (!snapshots || !snapshots.length) {
@@ -514,14 +1068,8 @@ function renderSnapshots(snapshots) {
 
 // ---------- Wire Up Events ----------
 function initEvents() {
-  // Tabs
   document.querySelectorAll(".tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      tab.classList.add("active");
-      document.getElementById(`tab-${tab.dataset.tab}`).classList.add("active");
-    });
+    tab.addEventListener("click", () => switchTab(tab.dataset.tab));
   });
 
   document.getElementById("btnRefreshAll").addEventListener("click", refreshStatus);
@@ -536,18 +1084,26 @@ function initEvents() {
     }
   });
 
-  // Move tab
-  document.getElementById("moveFilterProject").addEventListener("change", renderMoveTable);
-  document.getElementById("moveSearch").addEventListener("input", renderMoveTable);
+  // Move tab view switch
+  document.querySelectorAll("#moveViewMode .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#moveViewMode .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.moveViewMode = btn.dataset.mode;
+      renderMoveView();
+    });
+  });
+
+  document.getElementById("moveFilterProject").addEventListener("change", renderMoveView);
+  document.getElementById("moveSearch").addEventListener("input", renderMoveView);
   document.getElementById("moveTargetProject").addEventListener("change", updateMoveButtons);
 
   document.getElementById("moveCheckAll").addEventListener("change", (e) => {
-    const list = getFilteredMoveConvs();
-    list.forEach((c) => {
+    getFilteredMoveConvs().forEach((c) => {
       if (e.target.checked) state.moveSelected.add(c.conversation_id);
       else state.moveSelected.delete(c.conversation_id);
     });
-    renderMoveTable();
+    renderMoveView();
   });
 
   document.getElementById("btnToggleAddProject").addEventListener("click", () => {
@@ -581,22 +1137,98 @@ function initEvents() {
     const ids = [...state.moveSelected];
     const targetId = document.getElementById("moveTargetProject").value;
     if (!ids.length || !targetId) return;
+    const convById = Object.fromEntries(
+      (state.status?.conversations || []).map((c) => [c.conversation_id, c])
+    );
+    const movable = ids.filter((id) => convById[id]?.project_id !== targetId);
+    if (!movable.length) return;
     const targetName = document.getElementById("moveTargetProject").selectedOptions[0]?.text || targetId;
-    if (!confirm(`确定将选中的 ${ids.length} 条对话移动到：\n${targetName}\n\n（移动前会自动备份快照）`)) {
+    if (!confirm(`确定将 ${movable.length} 条对话移动到：\n${targetName}\n\n（移动前会自动备份快照）`)) {
       return;
     }
     try {
       const res = await apiJson("/api/move", {
         method: "POST",
-        body: JSON.stringify({ conversation_ids: ids, target_project_id: targetId }),
+        body: JSON.stringify({ conversation_ids: movable, target_project_id: targetId }),
       });
       state.moveSelected.clear();
       document.getElementById("moveCheckAll").checked = false;
-      toast(`已成功移动 ${res.moved_ids.length} 条对话至「${res.target_project.name}」（快照 ${res.snapshot_id}）`);
+      const skipNote = res.skipped_ids?.length ? `，跳过 ${res.skipped_ids.length} 条同区` : "";
+      toast(`已成功移动 ${res.moved_ids.length} 条对话至「${res.target_project.name}」${skipNote}（快照 ${res.snapshot_id}）`);
       await refreshStatus();
     } catch (err) {
       toast(err.message, "err");
     }
+  });
+
+  // Session browser events
+  document.querySelectorAll("#sessViewMode .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#sessViewMode .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.sessViewMode = btn.dataset.mode;
+      renderSessionList();
+    });
+  });
+
+  document.getElementById("sessFilterProject").addEventListener("change", renderSessionList);
+
+  let searchTimer = null;
+  document.getElementById("sessSearch").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    const q = document.getElementById("sessSearch").value.trim();
+    if (!q) {
+      state.sessFtsMap = null;
+      renderSessionList();
+      return;
+    }
+    searchTimer = setTimeout(async () => {
+      try {
+        const res = await apiJson(`/api/conversations/search?q=${encodeURIComponent(q)}`);
+        state.sessFtsMap = new Map((res.matches || []).map((m) => [m.conversation_id, m.snippet || ""]));
+      } catch {
+        state.sessFtsMap = null;
+      }
+      renderSessionList();
+    }, 220);
+  });
+
+  document.querySelectorAll("#sessPaneSwitch .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.sessPane = btn.dataset.pane;
+      renderSessionDetail();
+    });
+  });
+
+  document.getElementById("togShowThinking").addEventListener("change", renderSessionTimeline);
+  document.getElementById("togShowTools").addEventListener("change", renderSessionTimeline);
+  document.getElementById("togShowSystem").addEventListener("change", renderSessionTimeline);
+  document.getElementById("sessInChatSearch").addEventListener("input", renderSessionTimeline);
+
+  document.getElementById("sessCopyPath").addEventListener("click", () => {
+    if (state.sessDetail?.conversation?.local_path) {
+      copyText(state.sessDetail.conversation.local_path, "工作区路径");
+    }
+  });
+  document.getElementById("sessCopyId").addEventListener("click", () => {
+    if (state.sessDetail?.conversation?.conversation_id) {
+      copyText(state.sessDetail.conversation.conversation_id, "Conversation ID");
+    }
+  });
+
+  document.getElementById("btnSessExportMd").addEventListener("click", () => {
+    if (!state.sessActiveId) return;
+    const incTools = document.getElementById("togShowTools").checked ? "1" : "0";
+    window.location.href = `/api/conversations/markdown?id=${encodeURIComponent(state.sessActiveId)}&include_tools=${incTools}`;
+  });
+
+  document.getElementById("btnSessQuickMove").addEventListener("click", () => {
+    if (!state.sessActiveId) return;
+    state.moveSelected.clear();
+    state.moveSelected.add(state.sessActiveId);
+    switchTab("move");
+    renderMoveView();
+    toast("已在「工作区迁移」中选中该对话，请选择目标工作区");
   });
 
   // LAN tab
@@ -732,7 +1364,6 @@ function initEvents() {
 
 initEvents();
 refreshStatus();
-// Auto-refresh status & discovered LAN peers every 6 seconds
 setInterval(async () => {
   try {
     const data = await apiJson("/api/status");

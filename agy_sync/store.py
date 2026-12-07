@@ -401,7 +401,32 @@ def move_conversations(
         raise StoreError(f"目标工作区不存在: {target_project_id}")
 
     uri_plain, uri_encoded = windows_path_to_uris(target.local_path)
-    target_ids = expand_with_children(paths, conversation_ids, include_children=include_children)
+    expanded_ids = expand_with_children(paths, conversation_ids, include_children=include_children)
+
+    # Filter out conversations already belonging to the target workspace
+    target_uris_json = json.dumps([uri_encoded])
+    con_check = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
+    try:
+        current_meta = {
+            r[0]: (r[1] or "", r[2] or "")
+            for r in con_check.execute(
+                "SELECT conversation_id, project_id, workspace_uris FROM conversation_summaries"
+            ).fetchall()
+        }
+    finally:
+        con_check.close()
+
+    target_ids: list[str] = []
+    skipped_ids: list[str] = []
+    for cid in expanded_ids:
+        cur_proj, cur_uris = current_meta.get(cid, ("", ""))
+        if cur_proj == target.id and cur_uris == target_uris_json:
+            skipped_ids.append(cid)
+        else:
+            target_ids.append(cid)
+
+    if not target_ids:
+        raise StoreError(f"所选对话均已在目标工作区「{target.name}」中，无需迁移。")
 
     # Pre-validate every conversation DB before writing anything
     for cid in target_ids:
@@ -487,6 +512,7 @@ def move_conversations(
 
     return {
         "moved_ids": target_ids,
+        "skipped_ids": skipped_ids,
         "target_project": target.to_dict(),
         "snapshot_id": snapshot["snapshot_id"],
     }

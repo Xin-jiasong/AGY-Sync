@@ -4,14 +4,19 @@
 
 ## 核心功能
 
-1. **本地跨工作区移动对话**：无损改写 `conversations/<id>.db`、`conversation_summaries.db`（含 FTS5 全文搜索元数据）与 `agyhub_summaries_proto.pb` 中的工作区 URI 与 `project_id`。
-2. **局域网选择性同步（Pull / Push）**：
+1. **本地跨工作区移动对话**：
+   - 支持**按工作区分组折叠**与**平铺列表**两种视图，目标工作区与当前工作区一致时自动失能迁移按钮并智能跳过同区项。
+   - 无损改写 `conversations/<id>.db`、`conversation_summaries.db`（含 FTS5 全文搜索元数据）与 `agyhub_summaries_proto.pb` 中的工作区 URI 与 `project_id`。
+2. **历史会话浏览器（仿 CC Switch 双栏设计，只读、可在 Antigravity 运行时直接使用）**：
+   - 左侧支持按工作区分组/按时间平铺 + **FTS5 全文检索**（同时搜索标题与对话正文并展示匹配片段）。
+   - 右侧支持结构化对话时间线、Markdown 渲染、可折叠的思考过程与工具调用、关联 **Artifacts 文件预览**，以及一键导出可读 Markdown。
+3. **局域网选择性同步（Pull / Push）**：
    - 支持 UDP 局域网自动发现与手动输入 `IP:Port`。
    - 6 位动态 PIN 码配对认证，防止局域网内未授权访问；本地管理页面仅允许本机（`127.0.0.1`）访问。
    - 双端按 `last_modified_time`、`step_count` 与文件哈希自动比对（仅本端 / 仅对端 / 本端较新 / 对端较新 / 已一致 / 双端冲突）。
    - 同步导入时，按一致的本地工作区路径**自动重映射目标设备的 `project_id`（UUID）**；若目标设备尚未注册该项目，支持自动创建配置。
-3. **离线 `.agysync.zip` 导入 / 导出**：可导出自包含对话包（含 `.db`、`brain/`、`annotations/` 与索引数据），用于重装系统冷备或 U 盘迁移。
-4. **安全保护与一键回滚**：
+4. **离线 `.agysync.zip` 导入 / 导出**：可导出自包含对话包（含 `.db`、`brain/`、`annotations/` 与索引数据），用于重装系统冷备或 U 盘迁移。
+5. **安全保护与一键回滚**：
    - 写入前强制检测 `Antigravity.exe` / `language_server.exe` 进程，未彻底关闭时拒绝写入。
    - Schema 指纹自检，若未来 Antigravity 升级导致表或 Protobuf 结构变更则自动中止。
    - 每次写入前自动创建快照至 `%USERPROFILE%\.agy-sync\backups\`，支持在 Web UI 或 CLI 一键回滚。

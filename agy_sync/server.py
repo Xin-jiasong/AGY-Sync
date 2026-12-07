@@ -14,7 +14,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from . import __version__
 from .lan_sync import (
@@ -45,6 +45,12 @@ from .store import (
     list_projects,
     move_conversations,
     register_project,
+)
+from .transcript import (
+    read_artifact_content,
+    read_conversation_detail,
+    render_conversation_markdown,
+    search_conversations_fts,
 )
 
 
@@ -213,7 +219,9 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                 )
 
         def do_GET(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
             try:
                 # ---- LAN peer endpoints ----
                 if path == "/lan/ping":
@@ -274,6 +282,41 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/snapshots":
                     self._send_json({"snapshots": list_snapshots(app.paths)})
+                    return
+
+                if path == "/api/conversations/detail":
+                    cid = (qs.get("id") or [""])[0].strip()
+                    if not cid:
+                        raise StoreError("缺少对话 ID 参数。")
+                    self._send_json(read_conversation_detail(app.paths, cid))
+                    return
+
+                if path == "/api/conversations/artifact":
+                    cid = (qs.get("id") or [""])[0].strip()
+                    name = (qs.get("name") or [""])[0].strip()
+                    if not cid or not name:
+                        raise StoreError("缺少对话 ID 或文件名参数。")
+                    self._send_json(read_artifact_content(app.paths, cid, name))
+                    return
+
+                if path == "/api/conversations/markdown":
+                    cid = (qs.get("id") or [""])[0].strip()
+                    inc_tools = (qs.get("include_tools") or ["0"])[0] in ("1", "true", "yes")
+                    if not cid:
+                        raise StoreError("缺少对话 ID 参数。")
+                    detail = read_conversation_detail(app.paths, cid)
+                    md = render_conversation_markdown(detail, include_tools=inc_tools)
+                    safe_name = f"conversation_{cid[:8]}.md"
+                    self._send_bytes(
+                        md.encode("utf-8"),
+                        "text/markdown; charset=utf-8",
+                        download_filename=safe_name,
+                    )
+                    return
+
+                if path == "/api/conversations/search":
+                    q = (qs.get("q") or [""])[0].strip()
+                    self._send_json({"query": q, "matches": search_conversations_fts(app.paths, q)})
                     return
 
                 # Static assets

@@ -13,7 +13,7 @@
         <div class="brand-logo">AGY</div>
         <div>
           <h1>AGY-Sync</h1>
-          <p class="subtitle">Antigravity 跨工作区迁移 · 局域网选择性同步 · 离线冷备</p>
+          <p class="subtitle">Antigravity 历史会话浏览 · 跨工作区迁移 · 局域网选择性同步 · 离线冷备</p>
         </div>
       </div>
 
@@ -36,7 +36,7 @@
       <div>
         <strong>检测到 Antigravity 仍在运行：</strong>
         <span id="runningProcText"></span>
-        。为防止 SQLite 数据库损坏，所有写入、迁移与导入操作已被安全锁定；请彻底退出 Antigravity（含右下角系统托盘图标）后点击「刷新状态」。
+        。为防止 SQLite 数据库损坏，所有写入、迁移与导入操作已被安全锁定（只读浏览历史会话仍可正常使用）；请彻底退出 Antigravity（含系统托盘图标）后点击「刷新状态」。
       </div>
     </div>
 
@@ -49,6 +49,7 @@
 
     <nav class="tabs">
       <button class="tab active" data-tab="move">工作区迁移</button>
+      <button class="tab" data-tab="sessions">历史会话浏览</button>
       <button class="tab" data-tab="lan">局域网同步</button>
       <button class="tab" data-tab="archive">离线导入 / 导出</button>
       <button class="tab" data-tab="snapshots">快照回滚 <span id="snapCountBadge" class="badge">0</span></button>
@@ -59,6 +60,10 @@
       <section id="tab-move" class="tab-panel active">
         <div class="toolbar">
           <div class="toolbar-left">
+            <div class="segmented" id="moveViewMode">
+              <button class="seg-btn active" data-mode="grouped">按工作区分组</button>
+              <button class="seg-btn" data-mode="flat">平铺列表</button>
+            </div>
             <select id="moveFilterProject" class="input">
               <option value="">全部工作区</option>
             </select>
@@ -70,6 +75,7 @@
             <select id="moveTargetProject" class="input"></select>
             <button id="btnToggleAddProject" class="btn btn-secondary" title="将本地文件夹注册为 Antigravity 工作区">+ 注册工作区</button>
             <button id="btnDoMove" class="btn btn-primary" disabled>移动到目标工作区</button>
+            <span id="moveHintBadge" class="hint-pill hidden"></span>
           </div>
         </div>
 
@@ -80,7 +86,8 @@
           <button id="btnCancelAddProject" class="btn btn-secondary">取消</button>
         </div>
 
-        <div class="table-wrap">
+        <!-- Flat view -->
+        <div id="moveFlatWrap" class="table-wrap hidden">
           <table class="data-table">
             <thead>
               <tr>
@@ -90,14 +97,92 @@
                 <th class="col-num">步骤数</th>
                 <th class="col-size">大小</th>
                 <th class="col-time">最后修改</th>
+                <th class="col-action">浏览</th>
               </tr>
             </thead>
             <tbody id="moveTableBody"></tbody>
           </table>
         </div>
+
+        <!-- Grouped by workspace view -->
+        <div id="moveGroupedWrap" class="group-list"></div>
       </section>
 
-      <!-- TAB 2: LAN SYNC -->
+      <!-- TAB 2: SESSION BROWSER (CC Switch Style) -->
+      <section id="tab-sessions" class="tab-panel">
+        <div class="session-layout">
+          <aside class="session-sidebar">
+            <div class="sidebar-controls">
+              <input id="sessSearch" class="input" type="text" placeholder="全文搜索标题或对话内容 (FTS5)..." />
+              <div class="sidebar-row">
+                <select id="sessFilterProject" class="input flex-1">
+                  <option value="">全部工作区</option>
+                </select>
+                <div class="segmented segmented-sm" id="sessViewMode">
+                  <button class="seg-btn active" data-mode="grouped" title="按工作区分组">分组</button>
+                  <button class="seg-btn" data-mode="flat" title="按时间平铺">时间</button>
+                </div>
+              </div>
+              <div id="sessCountBar" class="muted sidebar-meta">共 0 条会话</div>
+            </div>
+            <div id="sessListWrap" class="session-list"></div>
+          </aside>
+
+          <section class="session-detail">
+            <div id="sessEmptyState" class="session-empty">
+              <div class="empty-icon">💬</div>
+              <h3>选择左侧会话开始浏览</h3>
+              <p class="muted">支持按工作区分组、FTS5 全文内容检索、查看关联 Artifacts 文档、折叠/展开工具调用与思考过程，以及一键导出 Markdown。</p>
+            </div>
+
+            <div id="sessDetailContent" class="session-detail-inner hidden">
+              <div class="session-header">
+                <div class="session-header-top">
+                  <div class="session-title-block">
+                    <h2 id="sessDetailTitle"></h2>
+                    <div class="session-meta-chips">
+                      <span id="sessMetaProject" class="ws-badge"></span>
+                      <button id="sessCopyPath" class="meta-copy-btn" title="点击复制工作区路径">📁 <span id="sessMetaPath"></span></button>
+                      <button id="sessCopyId" class="meta-copy-btn" title="点击复制 Conversation ID">🆔 <code id="sessMetaId"></code></button>
+                      <span id="sessMetaStats" class="muted"></span>
+                    </div>
+                  </div>
+                  <div class="session-header-actions">
+                    <button id="btnSessQuickMove" class="btn btn-secondary">去迁移</button>
+                    <button id="btnSessExportMd" class="btn btn-primary">导出 Markdown</button>
+                  </div>
+                </div>
+
+                <div class="session-subbar">
+                  <div class="subbar-left">
+                    <div class="segmented segmented-sm" id="sessPaneSwitch">
+                      <button class="seg-btn active" data-pane="timeline">对话记录</button>
+                      <button class="seg-btn" data-pane="artifacts">Artifacts <span id="sessArtifactCount" class="badge">0</span></button>
+                    </div>
+                    <input id="sessInChatSearch" class="input input-sm" type="text" placeholder="对话内过滤关键词..." />
+                  </div>
+                  <div class="subbar-right" id="sessTimelineToggles">
+                    <label class="checkbox-inline"><input type="checkbox" id="togShowThinking" /> 思考过程</label>
+                    <label class="checkbox-inline"><input type="checkbox" id="togShowTools" /> 工具调用与输出</label>
+                    <label class="checkbox-inline"><input type="checkbox" id="togShowSystem" /> 系统消息</label>
+                  </div>
+                </div>
+              </div>
+
+              <div id="sessTimelinePane" class="session-timeline"></div>
+
+              <div id="sessArtifactsPane" class="session-artifacts hidden">
+                <div id="sessArtifactTabs" class="artifact-tabs"></div>
+                <div id="sessArtifactViewer" class="artifact-viewer">
+                  <div class="muted">请选择上方的 Artifact 文件进行预览</div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- TAB 3: LAN SYNC -->
       <section id="tab-lan" class="tab-panel">
         <div class="card lan-connect-card">
           <div class="lan-row">
@@ -168,7 +253,7 @@
         </div>
       </section>
 
-      <!-- TAB 3: OFFLINE ARCHIVE -->
+      <!-- TAB 4: OFFLINE ARCHIVE -->
       <section id="tab-archive" class="tab-panel">
         <div class="split-grid">
           <div class="card">
@@ -233,7 +318,7 @@
         </div>
       </section>
 
-      <!-- TAB 4: SNAPSHOTS -->
+      <!-- TAB 5: SNAPSHOTS -->
       <section id="tab-snapshots" class="tab-panel">
         <div class="card">
           <div class="card-header">
