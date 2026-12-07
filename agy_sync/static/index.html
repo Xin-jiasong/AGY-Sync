@@ -148,7 +148,6 @@
                     </div>
                   </div>
                   <div class="session-header-actions">
-                    <button id="btnSessQuickMove" class="btn btn-secondary">去迁移</button>
                     <button id="btnSessExportMd" class="btn btn-primary">导出 Markdown</button>
                   </div>
                 </div>
@@ -165,11 +164,28 @@
                     <label class="checkbox-inline"><input type="checkbox" id="togShowThinking" /> 思考过程</label>
                     <label class="checkbox-inline"><input type="checkbox" id="togShowTools" /> 工具调用与输出</label>
                     <label class="checkbox-inline"><input type="checkbox" id="togShowSystem" /> 系统消息</label>
+                    <label class="checkbox-inline" title="默认屏蔽已撤回/重发覆盖的旧消息"><input type="checkbox" id="togShowRetracted" /> 显示已撤回 <span id="retractedCountTag" class="muted"></span></label>
                   </div>
                 </div>
               </div>
 
-              <div id="sessTimelinePane" class="session-timeline"></div>
+              <div id="sessTimelineWrap" class="session-timeline-wrap">
+                <div id="sessTimelinePane" class="session-timeline"></div>
+                <aside id="sessTurnRail" class="turn-rail hidden" aria-label="提问节点导航">
+                  <div class="turn-rail-track">
+                    <button id="btnTurnTop" class="turn-edge-btn" title="回到顶部">↑</button>
+                    <div id="sessTurnDots" class="turn-dots"></div>
+                    <button id="btnTurnBottom" class="turn-edge-btn" title="跳到底部">↓</button>
+                  </div>
+                  <div id="sessTurnPopover" class="turn-popover">
+                    <div class="turn-popover-head">
+                      <span>提问节点导航</span>
+                      <span id="turnPopoverCount" class="muted"></span>
+                    </div>
+                    <div id="sessTurnList" class="turn-popover-list"></div>
+                  </div>
+                </aside>
+              </div>
 
               <div id="sessArtifactsPane" class="session-artifacts hidden">
                 <div id="sessArtifactTabs" class="artifact-tabs"></div>

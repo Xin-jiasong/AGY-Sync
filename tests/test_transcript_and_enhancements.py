@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -60,6 +61,13 @@ class TestTranscriptAndMoveGuard(unittest.TestCase):
                 user_text="排查 Modbus CRC16 校验错误",
                 artifact_text="# CRC Report\nChecked polynomial 0xA001.",
             )
+
+            # Seed matching step indices 0..3 in mock conversation db
+            cdb_con = sqlite3.connect(str(paths.conversation_db(cid)))
+            for idx in range(1, 4):
+                cdb_con.execute("INSERT OR REPLACE INTO steps VALUES (?, ?)", (idx, b"ok"))
+            cdb_con.commit()
+            cdb_con.close()
 
             # Write realistic transcript_full.jsonl
             logs_dir = paths.brain_conv_dir(cid) / ".system_generated" / "logs"
@@ -149,6 +157,88 @@ class TestTranscriptAndMoveGuard(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_retracted_messages_detected_and_excluded_from_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_a = "11111111-1111-1111-1111-111111111111"
+            cid = "dddd4444-4444-4444-4444-444444444444"
+            paths = create_mock_antigravity(root, [(p_a, "Alpha", r"D:\W\Alpha")])
+            seed_conversation(
+                paths,
+                conv_id=cid,
+                title="Retract Test",
+                proj_id=p_a,
+                proj_name="Alpha",
+                local_path=r"D:\W\Alpha",
+            )
+            # Mock db has active steps 0..2
+            cdb_con = sqlite3.connect(str(paths.conversation_db(cid)))
+            for idx in range(1, 3):
+                cdb_con.execute("INSERT OR REPLACE INTO steps VALUES (?, ?)", (idx, b"ok"))
+            cdb_con.commit()
+            cdb_con.close()
+
+            logs_dir = paths.brain_conv_dir(cid) / ".system_generated" / "logs"
+            records = [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-07T04:00:00Z",
+                    "content": "<USER_REQUEST>\n打错了的提问\n</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "CANCELED",
+                    "created_at": "2026-12-07T04:00:01Z",
+                    "content": "中断的回复",
+                },
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-07T04:00:10Z",
+                    "content": "<USER_REQUEST>\n正确的提问\n</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-07T04:00:12Z",
+                    "content": "正确的回复",
+                },
+                {
+                    "step_index": 5,
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-07T04:00:20Z",
+                    "content": "<USER_REQUEST>\n尾部撤回未重发的提问\n</USER_REQUEST>",
+                },
+            ]
+            (logs_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                encoding="utf-8",
+            )
+
+            detail = read_conversation_detail(paths, cid)
+            self.assertEqual(detail["stats"]["user_turns"], 1)
+            self.assertEqual(detail["stats"]["retracted_user_turns"], 2)
+            self.assertEqual(detail["stats"]["retracted_count"], 3)
+
+            active_users = [m["content"] for m in detail["messages"] if m["role"] == "user" and not m["retracted"]]
+            retracted_users = [m["content"] for m in detail["messages"] if m["role"] == "user" and m["retracted"]]
+            self.assertEqual(active_users, ["正确的提问"])
+            self.assertEqual(retracted_users, ["打错了的提问", "尾部撤回未重发的提问"])
+
+            md_default = render_conversation_markdown(detail)
+            self.assertIn("正确的提问", md_default)
+            self.assertNotIn("打错了的提问", md_default)
+            self.assertNotIn("尾部撤回未重发的提问", md_default)
+
+            md_with_retracted = render_conversation_markdown(detail, include_retracted=True)
+            self.assertIn("打错了的提问", md_with_retracted)
 
 
 if __name__ == "__main__":

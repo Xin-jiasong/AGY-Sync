@@ -368,19 +368,21 @@ function renderMoveView() {
           const rowsHtml = collapsed
             ? ""
             : `
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th class="col-check"></th>
-                    <th>对话标题</th>
-                    <th class="col-num">步骤数</th>
-                    <th class="col-size">大小</th>
-                    <th class="col-time">最后修改</th>
-                    <th class="col-action">浏览</th>
-                  </tr>
-                </thead>
-                <tbody>${g.items.map((c) => buildMoveRowHtml(c, false)).join("")}</tbody>
-              </table>
+              <div class="ws-group-body">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th class="col-check"></th>
+                      <th>对话标题</th>
+                      <th class="col-num">步骤数</th>
+                      <th class="col-size">大小</th>
+                      <th class="col-time">最后修改</th>
+                      <th class="col-action">浏览</th>
+                    </tr>
+                  </thead>
+                  <tbody>${g.items.map((c) => buildMoveRowHtml(c, false)).join("")}</tbody>
+                </table>
+              </div>
             `;
           return `
             <div class="ws-group-card">
@@ -593,12 +595,15 @@ function renderSessionDetail() {
 
   document.getElementById("sessArtifactCount").textContent = String((d.artifacts || []).length);
 
+  const retCount = st.retracted_count || 0;
+  document.getElementById("retractedCountTag").textContent = retCount > 0 ? `(${retCount})` : "";
+
   // Pane switch buttons
   document.querySelectorAll("#sessPaneSwitch .seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.pane === state.sessPane);
   });
   const isTimeline = state.sessPane === "timeline";
-  document.getElementById("sessTimelinePane").classList.toggle("hidden", !isTimeline);
+  document.getElementById("sessTimelineWrap").classList.toggle("hidden", !isTimeline);
   document.getElementById("sessTimelineToggles").classList.toggle("hidden", !isTimeline);
   document.getElementById("sessInChatSearch").classList.toggle("hidden", !isTimeline);
   document.getElementById("sessArtifactsPane").classList.toggle("hidden", isTimeline);
@@ -610,19 +615,107 @@ function renderSessionDetail() {
   }
 }
 
+function updateActiveTurnNode() {
+  const pane = document.getElementById("sessTimelinePane");
+  const cards = [...pane.querySelectorAll("[data-turn-idx]")];
+  if (!cards.length) return;
+
+  const scrollTop = pane.scrollTop;
+  let activeTurn = cards[0].dataset.turnIdx;
+  for (const el of cards) {
+    if (el.offsetTop - 90 <= scrollTop) {
+      activeTurn = el.dataset.turnIdx;
+    } else {
+      break;
+    }
+  }
+  document.querySelectorAll("#sessTurnDots .turn-dot").forEach((d) => {
+    d.classList.toggle("active", d.dataset.turnIdx === activeTurn);
+  });
+  document.querySelectorAll("#sessTurnList .turn-pop-item").forEach((item) => {
+    item.classList.toggle("active", item.dataset.turnIdx === activeTurn);
+  });
+}
+
+function jumpToTurn(turnIdx) {
+  const target = document.getElementById(`sess-turn-${turnIdx}`);
+  if (!target) return;
+  target.scrollIntoView({ behavior: "smooth", block: "start" });
+  target.classList.remove("jump-flash");
+  void target.offsetWidth;
+  target.classList.add("jump-flash");
+  document.querySelectorAll("#sessTurnDots .turn-dot").forEach((d) => {
+    d.classList.toggle("active", d.dataset.turnIdx === String(turnIdx));
+  });
+  document.querySelectorAll("#sessTurnList .turn-pop-item").forEach((item) => {
+    item.classList.toggle("active", item.dataset.turnIdx === String(turnIdx));
+  });
+}
+
+function renderTurnNavigator(turns) {
+  const rail = document.getElementById("sessTurnRail");
+  const dotsEl = document.getElementById("sessTurnDots");
+  const listEl = document.getElementById("sessTurnList");
+  const countEl = document.getElementById("turnPopoverCount");
+
+  if (!turns.length) {
+    rail.classList.add("hidden");
+    dotsEl.innerHTML = "";
+    listEl.innerHTML = "";
+    return;
+  }
+
+  rail.classList.remove("hidden");
+  countEl.textContent = `${turns.length} 轮`;
+
+  dotsEl.innerHTML = turns
+    .map(
+      (t) =>
+        `<button class="turn-dot" data-turn-idx="${t.idx}" title="#${t.idx}: ${esc(t.preview)}">${t.idx}</button>`
+    )
+    .join("");
+
+  listEl.innerHTML = turns
+    .map(
+      (t) => `
+      <button class="turn-pop-item" data-turn-idx="${t.idx}">
+        <span class="turn-pop-num">${t.idx}</span>
+        <div class="turn-pop-body">
+          <div class="turn-pop-text">${esc(t.preview)}${t.retracted ? ' <span class="retracted-badge">已撤回</span>' : ""}</div>
+          <div class="turn-pop-time">${fmtTime(t.created_at)}</div>
+        </div>
+      </button>
+    `
+    )
+    .join("");
+
+  dotsEl.querySelectorAll(".turn-dot").forEach((btn) => {
+    btn.addEventListener("click", () => jumpToTurn(btn.dataset.turnIdx));
+  });
+  listEl.querySelectorAll(".turn-pop-item").forEach((btn) => {
+    btn.addEventListener("click", () => jumpToTurn(btn.dataset.turnIdx));
+  });
+
+  updateActiveTurnNode();
+}
+
 function renderSessionTimeline() {
   const d = state.sessDetail;
   if (!d) return;
   const showThinking = document.getElementById("togShowThinking").checked;
   const showTools = document.getElementById("togShowTools").checked;
   const showSystem = document.getElementById("togShowSystem").checked;
+  const showRetracted = document.getElementById("togShowRetracted").checked;
   const kw = document.getElementById("sessInChatSearch").value.trim();
   const kwLower = kw.toLowerCase();
 
   const pane = document.getElementById("sessTimelinePane");
   const blocks = [];
+  const turns = [];
+  let turnCounter = 0;
 
   for (const m of d.messages || []) {
+    if (m.retracted && !showRetracted) continue;
     if (m.role === "system" && !showSystem) continue;
     if (m.role === "tool" && !showTools) continue;
     if (m.role === "assistant") {
@@ -643,14 +736,32 @@ function renderSessionTimeline() {
       if (!haystack.includes(kwLower)) continue;
     }
 
+    let turnAttrs = "";
+    let turnPrefix = "";
+    if (m.role === "user") {
+      turnCounter += 1;
+      const cleanOneLine = String(m.content || "").replace(/\s+/g, " ").trim();
+      const preview = cleanOneLine.length > 44 ? `${cleanOneLine.slice(0, 44)}…` : cleanOneLine;
+      turns.push({
+        idx: turnCounter,
+        preview: preview || "(空提问)",
+        created_at: m.created_at || "",
+        retracted: Boolean(m.retracted),
+      });
+      turnAttrs = `id="sess-turn-${turnCounter}" data-turn-idx="${turnCounter}"`;
+      turnPrefix = ` #${turnCounter}`;
+    }
+
     const roleLabel =
       m.role === "user"
-        ? "用户"
+        ? `用户${turnPrefix}`
         : m.role === "assistant"
         ? `助手${m.model ? ` · ${m.model}` : ""}`
         : m.role === "tool"
         ? "工具输出"
         : "系统消息";
+
+    const retractedBadge = m.retracted ? `<span class="retracted-badge">已撤回</span>` : "";
 
     let innerHtml = "";
     if (showThinking && m.thinking) {
@@ -687,9 +798,9 @@ function renderSessionTimeline() {
     }
 
     blocks.push(`
-      <article class="msg-card role-${esc(m.role)}">
+      <article class="msg-card role-${esc(m.role)} ${m.retracted ? "is-retracted" : ""}" ${turnAttrs}>
         <div class="msg-head">
-          <span class="msg-role-tag">${esc(roleLabel)}</span>
+          <div><span class="msg-role-tag">${esc(roleLabel)}</span>${retractedBadge}</div>
           <span class="muted">Step #${m.step_index}${m.created_at ? ` · ${fmtTime(m.created_at)}` : ""}</span>
         </div>
         ${innerHtml}
@@ -700,6 +811,8 @@ function renderSessionTimeline() {
   pane.innerHTML = blocks.length
     ? blocks.join("")
     : `<div class="empty-cell">当前过滤条件下没有可显示的消息</div>`;
+
+  renderTurnNavigator(turns);
 }
 
 function renderSessionArtifacts() {
@@ -1203,7 +1316,20 @@ function initEvents() {
   document.getElementById("togShowThinking").addEventListener("change", renderSessionTimeline);
   document.getElementById("togShowTools").addEventListener("change", renderSessionTimeline);
   document.getElementById("togShowSystem").addEventListener("change", renderSessionTimeline);
+  document.getElementById("togShowRetracted").addEventListener("change", renderSessionTimeline);
   document.getElementById("sessInChatSearch").addEventListener("input", renderSessionTimeline);
+
+  document.getElementById("sessTimelinePane").addEventListener("scroll", () => {
+    updateActiveTurnNode();
+  });
+  document.getElementById("btnTurnTop").addEventListener("click", () => {
+    const pane = document.getElementById("sessTimelinePane");
+    pane.scrollTo({ top: 0, behavior: "smooth" });
+  });
+  document.getElementById("btnTurnBottom").addEventListener("click", () => {
+    const pane = document.getElementById("sessTimelinePane");
+    pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+  });
 
   document.getElementById("sessCopyPath").addEventListener("click", () => {
     if (state.sessDetail?.conversation?.local_path) {
@@ -1219,16 +1345,8 @@ function initEvents() {
   document.getElementById("btnSessExportMd").addEventListener("click", () => {
     if (!state.sessActiveId) return;
     const incTools = document.getElementById("togShowTools").checked ? "1" : "0";
-    window.location.href = `/api/conversations/markdown?id=${encodeURIComponent(state.sessActiveId)}&include_tools=${incTools}`;
-  });
-
-  document.getElementById("btnSessQuickMove").addEventListener("click", () => {
-    if (!state.sessActiveId) return;
-    state.moveSelected.clear();
-    state.moveSelected.add(state.sessActiveId);
-    switchTab("move");
-    renderMoveView();
-    toast("已在「工作区迁移」中选中该对话，请选择目标工作区");
+    const incRetracted = document.getElementById("togShowRetracted").checked ? "1" : "0";
+    window.location.href = `/api/conversations/markdown?id=${encodeURIComponent(state.sessActiveId)}&include_tools=${incTools}&include_retracted=${incRetracted}`;
   });
 
   // LAN tab

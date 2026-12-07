@@ -302,10 +302,15 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/conversations/markdown":
                     cid = (qs.get("id") or [""])[0].strip()
                     inc_tools = (qs.get("include_tools") or ["0"])[0] in ("1", "true", "yes")
+                    inc_retracted = (qs.get("include_retracted") or ["0"])[0] in ("1", "true", "yes")
                     if not cid:
                         raise StoreError("缺少对话 ID 参数。")
                     detail = read_conversation_detail(app.paths, cid)
-                    md = render_conversation_markdown(detail, include_tools=inc_tools)
+                    md = render_conversation_markdown(
+                        detail,
+                        include_tools=inc_tools,
+                        include_retracted=inc_retracted,
+                    )
                     safe_name = f"conversation_{cid[:8]}.md"
                     self._send_bytes(
                         md.encode("utf-8"),

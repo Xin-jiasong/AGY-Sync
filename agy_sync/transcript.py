@@ -136,16 +136,27 @@ def read_artifact_content(
     }
 
 
-def _parse_transcript_file(jsonl_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    messages: list[dict[str, Any]] = []
-    models: set[str] = set()
-    user_turns = 0
-    assistant_turns = 0
-    tool_calls_count = 0
-    total_in = 0
-    total_out = 0
-    total_cache = 0
+def _read_db_max_step_idx(paths: AntigravityPaths, conversation_id: str) -> int | None:
+    cdb = paths.conversation_db(conversation_id)
+    if not cdb.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{cdb.as_posix()}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT MAX(idx) FROM steps").fetchone()
+            return int(row[0]) if row and row[0] is not None else None
+        finally:
+            con.close()
+    except Exception:
+        return None
 
+
+def _parse_transcript_file(
+    jsonl_path: Path,
+    *,
+    db_max_step_idx: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    raw_records: list[dict[str, Any]] = []
     with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
@@ -155,116 +166,181 @@ def _parse_transcript_file(jsonl_path: Path) -> tuple[list[dict[str, Any]], dict
                 obj = json.loads(line)
             except Exception:
                 continue
+            if isinstance(obj, dict):
+                raw_records.append(obj)
 
-            rec_type = obj.get("type") or ""
-            step_idx = int(obj.get("step_index") or 0)
-            created_at = str(obj.get("created_at") or "")
+    # Detect retracted / rewound branches in append-only transcript logs:
+    # 1) A later record with step_index <= an earlier active record's step_index means
+    #    the conversation was rewound to step_index, overwriting all earlier active steps >= step_index.
+    # 2) Any record with status == "CANCELED" is retracted.
+    # 3) Any trailing record whose step_index > db_max_step_idx (from SQLite steps table) was retracted.
+    retracted_flags = [False] * len(raw_records)
+    active_stack: list[tuple[int, int]] = []  # (raw_idx, step_index)
+    for i, obj in enumerate(raw_records):
+        step_idx = int(obj.get("step_index") or 0)
+        status = str(obj.get("status") or "").upper()
+        while active_stack and active_stack[-1][1] >= step_idx:
+            old_i, _ = active_stack.pop()
+            retracted_flags[old_i] = True
+        if status == "CANCELED":
+            retracted_flags[i] = True
+        else:
+            active_stack.append((i, step_idx))
 
-            if rec_type == "USER_INPUT":
-                user_text, sys_note = _clean_user_input(str(obj.get("content") or ""))
-                if sys_note:
-                    messages.append(
-                        {
-                            "step_index": step_idx,
-                            "role": "system",
-                            "created_at": created_at,
-                            "content": sys_note,
-                            "thinking": "",
-                            "tool_calls": [],
-                            "model": "",
-                        }
-                    )
-                if user_text:
-                    user_turns += 1
-                    messages.append(
-                        {
-                            "step_index": step_idx,
-                            "role": "user",
-                            "created_at": created_at,
-                            "content": user_text,
-                            "thinking": "",
-                            "tool_calls": [],
-                            "model": "",
-                        }
-                    )
-            elif rec_type == "PLANNER_RESPONSE":
-                content = str(obj.get("content") or "").strip()
-                thinking = str(obj.get("thinking") or "").strip()
-                raw_calls = obj.get("tool_calls") or []
-                calls = [
+    if db_max_step_idx is not None:
+        for i, obj in enumerate(raw_records):
+            if int(obj.get("step_index") or 0) > db_max_step_idx:
+                retracted_flags[i] = True
+
+    messages: list[dict[str, Any]] = []
+    models: set[str] = set()
+    user_turns = 0
+    assistant_turns = 0
+    tool_calls_count = 0
+    retracted_count = 0
+    retracted_user_turns = 0
+    total_in = 0
+    total_out = 0
+    total_cache = 0
+
+    for i, obj in enumerate(raw_records):
+        is_retracted = retracted_flags[i]
+        rec_type = obj.get("type") or ""
+        step_idx = int(obj.get("step_index") or 0)
+        created_at = str(obj.get("created_at") or "")
+        status = str(obj.get("status") or "")
+
+        if rec_type == "USER_INPUT":
+            user_text, sys_note = _clean_user_input(str(obj.get("content") or ""))
+            if sys_note:
+                messages.append(
                     {
-                        "name": str(tc.get("name") or "tool"),
-                        "args": _format_tool_args(tc.get("args")),
+                        "step_index": step_idx,
+                        "role": "system",
+                        "created_at": created_at,
+                        "content": sys_note,
+                        "thinking": "",
+                        "tool_calls": [],
+                        "model": "",
+                        "retracted": is_retracted,
+                        "status": status,
                     }
-                    for tc in raw_calls
-                    if isinstance(tc, dict)
-                ]
-                model = str(obj.get("model") or "")
+                )
+            if user_text:
+                if is_retracted:
+                    retracted_count += 1
+                    retracted_user_turns += 1
+                else:
+                    user_turns += 1
+                messages.append(
+                    {
+                        "step_index": step_idx,
+                        "role": "user",
+                        "created_at": created_at,
+                        "content": user_text,
+                        "thinking": "",
+                        "tool_calls": [],
+                        "model": "",
+                        "retracted": is_retracted,
+                        "status": status,
+                    }
+                )
+        elif rec_type == "PLANNER_RESPONSE":
+            content = str(obj.get("content") or "").strip()
+            thinking = str(obj.get("thinking") or "").strip()
+            raw_calls = obj.get("tool_calls") or []
+            calls = [
+                {
+                    "name": str(tc.get("name") or "tool"),
+                    "args": _format_tool_args(tc.get("args")),
+                }
+                for tc in raw_calls
+                if isinstance(tc, dict)
+            ]
+            model = str(obj.get("model") or "")
+            in_tok = int(obj.get("input_tokens") or 0)
+            out_tok = int(obj.get("output_tokens") or 0)
+            cache_tok = int(obj.get("cache_read_tokens") or 0)
+
+            if is_retracted:
+                if content or thinking or calls:
+                    retracted_count += 1
+            else:
                 if model:
                     models.add(model)
-                in_tok = int(obj.get("input_tokens") or 0)
-                out_tok = int(obj.get("output_tokens") or 0)
-                cache_tok = int(obj.get("cache_read_tokens") or 0)
                 total_in += in_tok
                 total_out += out_tok
                 total_cache += cache_tok
                 tool_calls_count += len(calls)
                 if content:
                     assistant_turns += 1
-                if content or thinking or calls:
-                    messages.append(
-                        {
-                            "step_index": step_idx,
-                            "role": "assistant",
-                            "created_at": created_at,
-                            "content": content,
-                            "thinking": thinking,
-                            "tool_calls": calls,
-                            "model": model,
-                            "input_tokens": in_tok,
-                            "output_tokens": out_tok,
-                            "cache_read_tokens": cache_tok,
-                        }
-                    )
-            elif rec_type == "GENERIC":
-                raw_out = str(obj.get("content") or "").strip()
-                if not raw_out:
-                    continue
-                truncated = len(raw_out) > _MAX_TOOL_OUTPUT_CHARS
-                preview = raw_out[:_MAX_TOOL_OUTPUT_CHARS] if truncated else raw_out
+
+            if content or thinking or calls:
                 messages.append(
                     {
                         "step_index": step_idx,
-                        "role": "tool",
+                        "role": "assistant",
                         "created_at": created_at,
-                        "content": preview,
-                        "truncated": truncated,
+                        "content": content,
+                        "thinking": thinking,
+                        "tool_calls": calls,
+                        "model": model,
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "cache_read_tokens": cache_tok,
+                        "retracted": is_retracted,
+                        "status": status,
+                    }
+                )
+        elif rec_type == "GENERIC":
+            raw_out = str(obj.get("content") or "").strip()
+            if not raw_out:
+                continue
+            truncated = len(raw_out) > _MAX_TOOL_OUTPUT_CHARS
+            preview = raw_out[:_MAX_TOOL_OUTPUT_CHARS] if truncated else raw_out
+            if is_retracted:
+                retracted_count += 1
+            messages.append(
+                {
+                    "step_index": step_idx,
+                    "role": "tool",
+                    "created_at": created_at,
+                    "content": preview,
+                    "truncated": truncated,
+                    "thinking": "",
+                    "tool_calls": [],
+                    "model": "",
+                    "retracted": is_retracted,
+                    "status": status,
+                }
+            )
+        elif rec_type == "SYSTEM_MESSAGE":
+            raw_sys = str(obj.get("content") or "").strip()
+            m = _SYS_MSG_WRAP_RE.search(raw_sys)
+            text = m.group(1).strip() if m else raw_sys
+            if text:
+                if is_retracted:
+                    retracted_count += 1
+                messages.append(
+                    {
+                        "step_index": step_idx,
+                        "role": "system",
+                        "created_at": created_at,
+                        "content": text,
                         "thinking": "",
                         "tool_calls": [],
                         "model": "",
+                        "retracted": is_retracted,
+                        "status": status,
                     }
                 )
-            elif rec_type == "SYSTEM_MESSAGE":
-                raw_sys = str(obj.get("content") or "").strip()
-                m = _SYS_MSG_WRAP_RE.search(raw_sys)
-                text = m.group(1).strip() if m else raw_sys
-                if text:
-                    messages.append(
-                        {
-                            "step_index": step_idx,
-                            "role": "system",
-                            "created_at": created_at,
-                            "content": text,
-                            "thinking": "",
-                            "tool_calls": [],
-                            "model": "",
-                        }
-                    )
 
     stats = {
         "user_turns": user_turns,
         "assistant_turns": assistant_turns,
         "tool_calls_count": tool_calls_count,
+        "retracted_count": retracted_count,
+        "retracted_user_turns": retracted_user_turns,
         "total_input_tokens": total_in,
         "total_output_tokens": total_out,
         "total_cache_read_tokens": total_cache,
@@ -351,14 +427,17 @@ def read_conversation_detail(paths: AntigravityPaths, conversation_id: str) -> d
     full_path = logs_dir / "transcript_full.jsonl"
     compact_path = logs_dir / "transcript.jsonl"
 
+    db_max_step_idx = _read_db_max_step_idx(paths, conversation_id)
     if full_path.exists():
-        messages, stats = _parse_transcript_file(full_path)
+        messages, stats = _parse_transcript_file(full_path, db_max_step_idx=db_max_step_idx)
         source = "transcript_full"
     elif compact_path.exists():
-        messages, stats = _parse_transcript_file(compact_path)
+        messages, stats = _parse_transcript_file(compact_path, db_max_step_idx=db_max_step_idx)
         source = "transcript"
     else:
         messages, stats = _fallback_from_fts(paths, conversation_id)
+        stats.setdefault("retracted_count", 0)
+        stats.setdefault("retracted_user_turns", 0)
         source = "fts_fallback"
 
     stats["source"] = source
@@ -372,7 +451,11 @@ def read_conversation_detail(paths: AntigravityPaths, conversation_id: str) -> d
     }
 
 
-def render_conversation_markdown(detail: dict[str, Any], include_tools: bool = False) -> str:
+def render_conversation_markdown(
+    detail: dict[str, Any],
+    include_tools: bool = False,
+    include_retracted: bool = False,
+) -> str:
     """Render a conversation detail payload into a clean readable Markdown document."""
     c = detail["conversation"]
     st = detail["stats"]
@@ -389,6 +472,8 @@ def render_conversation_markdown(detail: dict[str, Any], include_tools: bool = F
     ]
 
     for msg in detail.get("messages", []):
+        if msg.get("retracted") and not include_retracted:
+            continue
         role = msg.get("role")
         if role == "user":
             lines.append(f"## 用户 ({msg.get('created_at', '')})")
