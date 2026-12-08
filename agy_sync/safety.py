@@ -13,7 +13,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
 from .paths import AntigravityPaths
@@ -208,6 +208,29 @@ def _remove_wal_sidecars(db_path: Path) -> None:
                 pass
 
 
+def _resolve_snapshot_dir(paths: AntigravityPaths, snapshot_id: str) -> Path:
+    """Strictly validate snapshot_id as a single directory name inside backup_root."""
+    sid = (snapshot_id or "").strip()
+    if (
+        not sid
+        or sid in (".", "..")
+        or "/" in sid
+        or "\\" in sid
+        or ":" in sid
+        or "\x00" in sid
+        or ".." in Path(sid).parts
+        or Path(sid).is_absolute()
+        or bool(PureWindowsPath(sid).drive)
+    ):
+        raise SafetyError(f"非法的快照 ID（拒绝路径穿越）: {snapshot_id!r}")
+
+    backup_root = paths.backup_root.resolve()
+    snap_dir = (backup_root / sid).resolve()
+    if snap_dir.parent != backup_root:
+        raise SafetyError(f"非法的快照路径（越出备份目录）: {snapshot_id!r}")
+    return snap_dir
+
+
 def create_snapshot(
     paths: AntigravityPaths,
     action: str,
@@ -215,6 +238,7 @@ def create_snapshot(
     extra_files: Iterable[Path] = (),
     include_brain: bool = False,
     details: str = "",
+    recommended_mode: str = "",
 ) -> dict:
     """Create a restorable pre-write snapshot of all files that may be touched."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
@@ -285,6 +309,7 @@ def create_snapshot(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "action": action,
         "details": details,
+        "recommended_mode": recommended_mode,
         "conversation_ids": conv_list,
         "total_conversations_at_snapshot": len(index_snapshot),
         "index_snapshot": index_snapshot,
@@ -349,7 +374,7 @@ def _materialize_snapshot_summaries_db(snap_dir: Path, meta: dict, tmp_dir: Path
 
 def preview_rollback(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any]:
     """Compare current Antigravity state against a snapshot to warn about potential data loss."""
-    snap_dir = paths.backup_root / snapshot_id
+    snap_dir = _resolve_snapshot_dir(paths, snapshot_id)
     meta_file = snap_dir / "meta.json"
     if not meta_file.exists():
         raise SafetyError(f"快照不存在: {snapshot_id}")
@@ -404,7 +429,15 @@ def preview_rollback(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any
 
     snaps = list_snapshots(paths)
     is_latest = bool(snaps and snaps[0]["snapshot_id"] == snapshot_id)
-    can_surgical = bool(target_ids) and _find_snapshot_entry_path(snap_dir, meta, "conversation_summaries.db") is not None
+    can_surgical = (
+        bool(target_ids)
+        and _find_snapshot_entry_path(snap_dir, meta, "conversation_summaries.db") is not None
+    )
+    explicit_rec = str(meta.get("recommended_mode") or "")
+    if explicit_rec == "full":
+        recommended_mode = "full"
+    else:
+        recommended_mode = "surgical" if can_surgical else "full"
 
     return {
         "snapshot_id": snapshot_id,
@@ -416,7 +449,7 @@ def preview_rollback(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any
         "current_total_count": len(cur_index),
         "is_latest_snapshot": is_latest,
         "can_surgical": can_surgical,
-        "recommended_mode": "surgical" if can_surgical else "full",
+        "recommended_mode": recommended_mode,
         "added_since_snapshot": added_since,
         "modified_other_since_snapshot": modified_other,
         "modified_targets_since_snapshot": modified_targets,
@@ -553,9 +586,10 @@ def _restore_surgical(
             dst_con.close()
 
     # 3. Surgically restore target_ids in agyhub_summaries_proto.pb
+    # Even if hub.pb did not exist at snapshot time (snap_hub is None), remove newly imported entries.
     snap_hub = _find_snapshot_entry_path(snap_dir, meta, "agyhub_summaries_proto.pb")
-    if snap_hub and paths.hub_summaries_pb.exists():
-        snap_entries = extract_agyhub_entries(snap_hub.read_bytes())
+    if paths.hub_summaries_pb.exists():
+        snap_entries = extract_agyhub_entries(snap_hub.read_bytes()) if snap_hub else {}
         cur_pb = paths.hub_summaries_pb.read_bytes()
         to_upsert = {cid: snap_entries[cid] for cid in target_ids if cid in snap_entries}
         to_remove = [cid for cid in target_ids if cid not in snap_entries]
@@ -591,7 +625,7 @@ def restore_snapshot(
     if mode not in ("surgical", "full"):
         raise SafetyError(f"不支持的回滚模式: {mode}")
 
-    snap_dir = paths.backup_root / snapshot_id
+    snap_dir = _resolve_snapshot_dir(paths, snapshot_id)
     meta_file = snap_dir / "meta.json"
     if not meta_file.exists():
         raise SafetyError(f"快照不存在: {snapshot_id}")
@@ -601,12 +635,26 @@ def restore_snapshot(
 
     safety_snap_id = ""
     if create_safety_backup:
+        # Include any extra non-global files tracked by the snapshot being restored (e.g. auto-created project JSONs)
+        global_names = {
+            "conversation_summaries.db",
+            "conversation_summaries.db-wal",
+            "conversation_summaries.db-shm",
+            "agyhub_summaries_proto.pb",
+        }
+        extra_paths = [
+            Path(e["original_path"])
+            for e in meta.get("entries", [])
+            if Path(e["original_path"]).name not in global_names
+        ]
         safety_snap = create_snapshot(
             paths,
             action=f"pre_rollback_{mode}",
             conversation_ids=target_ids,
+            extra_files=extra_paths,
             include_brain=True,
             details=f"回滚 {snapshot_id} ({mode}) 前自动保护快照",
+            recommended_mode="full" if mode == "full" else "surgical",
         )
         safety_snap_id = safety_snap["snapshot_id"]
 

@@ -26,6 +26,7 @@ from .lan_sync import (
     LanDiscovery,
     LanSyncError,
     PinAuthManager,
+    PinRateLimitError,
     get_local_ipv4_addresses,
 )
 from .paths import AntigravityPaths
@@ -62,6 +63,13 @@ STATIC_DIR = (
     if hasattr(sys, "_MEIPASS")
     else Path(__file__).parent / "static"
 )
+
+MAX_JSON_BODY_BYTES = 16 * 1024 * 1024       # 16 MB for JSON payloads
+MAX_BUNDLE_BYTES = 512 * 1024 * 1024         # 512 MB for .agysync.zip uploads
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds configured size limits."""
 
 
 class AgySyncApp:
@@ -134,11 +142,15 @@ class AgySyncApp:
             "schema_error": schema_error,
         }
 
-    def save_uploaded_bundle(self, data: bytes) -> tuple[str, Path]:
+    def allocate_uploaded_bundle_path(self) -> tuple[str, Path]:
         upload_id = uuid.uuid4().hex
         p = self._temp_dir / f"{upload_id}.agysync.zip"
-        p.write_bytes(data)
         self._uploads[upload_id] = p
+        return upload_id, p
+
+    def save_uploaded_bundle(self, data: bytes) -> tuple[str, Path]:
+        upload_id, p = self.allocate_uploaded_bundle_path()
+        p.write_bytes(data)
         return upload_id, p
 
     def get_uploaded_bundle(self, upload_id: str) -> Path:
@@ -160,11 +172,47 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
             ip = self.client_address[0]
             return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
-        def _read_body(self) -> bytes:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            if length <= 0:
+        def _read_body(self, max_bytes: int = MAX_JSON_BODY_BYTES) -> bytes:
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise StoreError("无效的 Content-Length 头。") from exc
+            if length < 0:
+                raise StoreError("无效的 Content-Length 头。")
+            if length > max_bytes:
+                raise PayloadTooLargeError(
+                    f"请求体过大（{length} 字节），超出上限 {max_bytes // (1024 * 1024)} MB。"
+                )
+            if length == 0:
                 return b""
             return self.rfile.read(length)
+
+        def _read_body_to_file(self, dest: Path, max_bytes: int = MAX_BUNDLE_BYTES) -> int:
+            """Stream request body in 256 KB chunks directly to disk with strict size enforcement."""
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise StoreError("无效的 Content-Length 头。") from exc
+            if length <= 0:
+                return 0
+            if length > max_bytes:
+                raise PayloadTooLargeError(
+                    f"上传包体积过大（{length / (1024 * 1024):.1f} MB），超出上限 {max_bytes // (1024 * 1024)} MB。"
+                )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            remaining = length
+            written = 0
+            with dest.open("wb") as fh:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(262144, remaining))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+                    written += len(chunk)
+            return written
 
         def _read_json(self) -> dict[str, Any]:
             raw = self._read_body()
@@ -222,9 +270,9 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                 )
                 return False
             host = (self.headers.get("Host") or "").strip().lower()
-            if host and host not in self._allowed_local_hosts():
+            if not host or host not in self._allowed_local_hosts():
                 self._send_json(
-                    {"error": f"非法的本地 Host 头（防 DNS Rebinding 保护）: {host}"},
+                    {"error": f"缺少或非法的本地 Host 头（防 DNS Rebinding 保护）: {host or '(空)'}"},
                     status=HTTPStatus.FORBIDDEN,
                 )
                 return False
@@ -267,9 +315,9 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
 
         def _require_lan_token(self) -> bool:
             token = self.headers.get("X-AGY-Token")
-            if not app.pin_auth.verify_token(token):
+            if not app.pin_auth.verify_token(token, self.client_address[0]):
                 self._send_json(
-                    {"error": "未授权：请先使用正确的 6 位 PIN 码完成配对。"},
+                    {"error": "未授权或会话令牌已过期：请使用当前 6 位 PIN 码重新配对。"},
                     status=HTTPStatus.UNAUTHORIZED,
                 )
                 return False
@@ -278,6 +326,10 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
         def _handle_error(self, exc: Exception) -> None:
             if isinstance(exc, SafetyError):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            elif isinstance(exc, PayloadTooLargeError):
+                self._send_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            elif isinstance(exc, PinRateLimitError):
+                self._send_json({"error": str(exc)}, status=HTTPStatus.TOO_MANY_REQUESTS)
             elif isinstance(exc, (StoreError, ProtoWireError, ValueError)):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             elif isinstance(exc, LanSyncError):
@@ -465,14 +517,15 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                 if path == "/lan/import":
                     if not self._require_lan_token():
                         return
-                    raw_zip = self._read_body()
                     opt_header = self.headers.get("X-AGY-Options", "")
                     opts: dict[str, Any] = {}
                     if opt_header:
                         opts = json.loads(base64.b64decode(opt_header).decode("utf-8"))
                     with tempfile.TemporaryDirectory(prefix="agysync_lan_imp_") as td:
                         in_zip = Path(td) / "incoming.agysync.zip"
-                        in_zip.write_bytes(raw_zip)
+                        written = self._read_body_to_file(in_zip, max_bytes=MAX_BUNDLE_BYTES)
+                        if written <= 0:
+                            raise StoreError("接收到的导入包为空。")
                         with app._write_lock:
                             res = import_bundle(
                                 app.paths,
@@ -549,10 +602,12 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/import/inspect":
-                    raw_zip = self._read_body()
-                    if not raw_zip:
+                    upload_id, saved = app.allocate_uploaded_bundle_path()
+                    written = self._read_body_to_file(saved, max_bytes=MAX_BUNDLE_BYTES)
+                    if written <= 0:
+                        if saved.exists():
+                            saved.unlink()
                         raise StoreError("上传的文件为空。")
-                    upload_id, saved = app.save_uploaded_bundle(raw_zip)
                     info = inspect_bundle(app.paths, saved)
                     info["upload_id"] = upload_id
                     self._send_json(info)

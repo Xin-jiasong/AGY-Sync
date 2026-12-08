@@ -26,6 +26,10 @@ class LanSyncError(RuntimeError):
     """Raised when LAN peer communication or authentication fails."""
 
 
+class PinRateLimitError(LanSyncError):
+    """Raised when a remote IP exceeds PIN pairing failure threshold."""
+
+
 def _is_lan_ipv4(addr: str) -> bool:
     parts = addr.split(".")
     if len(parts) != 4:
@@ -82,12 +86,23 @@ def get_local_ipv4_addresses() -> list[str]:
 
 
 class PinAuthManager:
-    """Manages the local 6-digit pairing PIN and issued peer bearer tokens."""
+    """Manages the local 6-digit pairing PIN, brute-force rate limits, and IP-bound expiring tokens."""
 
-    def __init__(self, initial_pin: str | None = None) -> None:
+    def __init__(
+        self,
+        initial_pin: str | None = None,
+        *,
+        max_failed_attempts: int = 5,
+        lockout_seconds: float = 300.0,
+        token_idle_ttl: float = 1800.0,
+    ) -> None:
         self._lock = threading.Lock()
         self._pin = initial_pin.strip() if initial_pin else self._generate_pin()
+        self._max_failed_attempts = max_failed_attempts
+        self._lockout_seconds = lockout_seconds
+        self._token_idle_ttl = token_idle_ttl
         self._tokens: dict[str, dict[str, Any]] = {}
+        self._failures: dict[str, dict[str, Any]] = {}  # peer_ip -> {count, locked_until}
 
     @staticmethod
     def _generate_pin() -> str:
@@ -98,28 +113,64 @@ class PinAuthManager:
         with self._lock:
             return self._pin
 
-    def rotate_pin(self) -> str:
+    def rotate_pin(self, *, revoke_tokens: bool = True) -> str:
         with self._lock:
             self._pin = self._generate_pin()
+            if revoke_tokens:
+                self._tokens.clear()
+            self._failures.clear()
             return self._pin
 
     def pair(self, submitted_pin: str, peer_name: str, peer_ip: str) -> str:
+        now = time.time()
         with self._lock:
+            rec = self._failures.get(peer_ip)
+            if rec and now < rec.get("locked_until", 0.0):
+                remain = int(rec["locked_until"] - now) + 1
+                raise PinRateLimitError(
+                    f"PIN 输错次数过多，来源 {peer_ip} 已被临时锁定，请 {remain} 秒后重试（或在服务端刷新 PIN）。"
+                )
+
             if not submitted_pin or not hmac.compare_digest(submitted_pin.strip(), self._pin):
-                raise LanSyncError("配对失败：6 位 PIN 码不正确。")
+                count = (rec["count"] if rec and now >= rec.get("locked_until", 0.0) else 0) + 1
+                # Reset counter if previous lockout expired
+                if rec and rec.get("locked_until", 0.0) > 0 and now >= rec["locked_until"]:
+                    count = 1
+                locked_until = now + self._lockout_seconds if count >= self._max_failed_attempts else 0.0
+                self._failures[peer_ip] = {"count": count, "locked_until": locked_until}
+                if locked_until:
+                    raise PinRateLimitError(
+                        f"PIN 连续输错 {count} 次，来源 {peer_ip} 已被锁定 {int(self._lockout_seconds)} 秒。"
+                    )
+                raise LanSyncError(
+                    f"配对失败：6 位 PIN 码不正确（剩余尝试次数：{self._max_failed_attempts - count}）。"
+                )
+
+            self._failures.pop(peer_ip, None)
             token = secrets.token_urlsafe(32)
             self._tokens[token] = {
                 "peer_name": peer_name or "Unknown",
                 "peer_ip": peer_ip,
-                "paired_at": time.time(),
+                "paired_at": now,
+                "last_used": now,
             }
             return token
 
-    def verify_token(self, token: str | None) -> bool:
+    def verify_token(self, token: str | None, peer_ip: str | None = None) -> bool:
         if not token:
             return False
+        now = time.time()
         with self._lock:
-            return token in self._tokens
+            entry = self._tokens.get(token)
+            if not entry:
+                return False
+            if peer_ip is not None and entry.get("peer_ip") != peer_ip:
+                return False
+            if now - float(entry.get("last_used", 0.0)) > self._token_idle_ttl:
+                self._tokens.pop(token, None)
+                return False
+            entry["last_used"] = now
+            return True
 
 
 class LanDiscovery:

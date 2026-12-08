@@ -60,6 +60,12 @@ python -m agy_sync rollback <snapshot_id>
 pwsh .\build_exe.ps1
 ```
 
+## 使用边界与安全说明
+
+1. **冷同步约束**：所有写盘操作（迁移、导入、同步、回滚）前都会检测 `Antigravity.exe` / `language_server.exe`（检测失败时按 Fail-Closed 拒绝写入），请确保两端 Antigravity 已彻底退出。
+2. **局域网传输安全**：局域网同步基于本地 HTTP + 6 位 PIN 令牌鉴权（含按来源 IP 失败限速、令牌 IP 绑定、30 分钟空闲过期与刷新 PIN 自动吊销），但包体本身为明文 HTTP，请**仅在可信私有局域网中使用，同步完毕后关闭服务**。
+3. **跨 Windows 用户名同步提示**：若两台电脑的 Windows 用户名不同（例如 `C:\Users\Alice` 与 `C:\Users\Bob`），对话本身、续聊与侧边栏 Artifacts 面板均正常工作，但历史消息气泡中已写死的旧用户目录 `file:///` 绝对链接可能无法直接点击打开。
+
 ## 运行自动化测试
 
 ```powershell

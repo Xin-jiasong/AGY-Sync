@@ -165,6 +165,46 @@ def _rewrite_workspace_submessage(payload: bytes, uri_plain: str, context: str) 
     return encode_fields(new_sub)
 
 
+def _extract_workspace_uri_key(payload: bytes) -> str:
+    try:
+        for sf in decode_fields(payload):
+            if sf.field_number == 1 and sf.wire_type == 2:
+                return sf.payload.decode("utf-8").rstrip("/").lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _build_workspace_fields(
+    existing_fields: list[WireField],
+    field_number: int,
+    all_plain_uris: list[str],
+    context: str,
+) -> list[WireField]:
+    """Build rewritten workspace submessage fields, preserving field 3 for every matching root."""
+    by_uri_key: dict[str, WireField] = {}
+    for ef in existing_fields:
+        k = _extract_workspace_uri_key(ef.payload)
+        if k and k not in by_uri_key:
+            by_uri_key[k] = ef
+
+    out: list[WireField] = []
+    for idx, uri in enumerate(all_plain_uris):
+        key = uri.rstrip("/").lower()
+        matched = by_uri_key.get(key)
+        if matched is not None:
+            updated = _rewrite_workspace_submessage(matched.payload, uri, context)
+            out.append(WireField(field_number, 2, matched.raw_tag, updated))
+        elif idx == 0 and existing_fields:
+            updated = _rewrite_workspace_submessage(existing_fields[0].payload, uri, context)
+            out.append(WireField(field_number, 2, existing_fields[0].raw_tag, updated))
+        else:
+            out.append(
+                _make_msg_field(field_number, [_make_string_field(1, uri), _make_string_field(3, "")])
+            )
+    return out
+
+
 def rewrite_trajectory_metadata(
     blob: bytes,
     uri_plain: str,
@@ -183,6 +223,11 @@ def rewrite_trajectory_metadata(
     """
     fields = decode_fields(blob)
     all_plain_uris = [uri_plain, *(u for u in extra_plain_uris if u and u != uri_plain)]
+    existing_f1 = [f for f in fields if f.field_number == 1]
+    for ef in existing_f1:
+        if ef.wire_type != 2:
+            raise ProtoWireError(f"trajectory_metadata.field1 expected wire_type 2, got {ef.wire_type}")
+
     new_fields: list[WireField] = []
     saw_f1 = False
     saw_f7 = False
@@ -190,17 +235,10 @@ def rewrite_trajectory_metadata(
 
     for f in fields:
         if f.field_number == 1:
-            if f.wire_type != 2:
-                raise ProtoWireError(f"trajectory_metadata.field1 expected wire_type 2, got {f.wire_type}")
             if not saw_f1:
-                updated_primary = _rewrite_workspace_submessage(
-                    f.payload, all_plain_uris[0], "trajectory_metadata.field1"
+                new_fields.extend(
+                    _build_workspace_fields(existing_f1, 1, all_plain_uris, "trajectory_metadata.field1")
                 )
-                new_fields.append(WireField(1, 2, f.raw_tag, updated_primary))
-                for extra_uri in all_plain_uris[1:]:
-                    new_fields.append(
-                        _make_msg_field(1, [_make_string_field(1, extra_uri), _make_string_field(3, "")])
-                    )
                 saw_f1 = True
         elif f.field_number == 7:
             if f.wire_type != 2:
@@ -258,23 +296,21 @@ def rewrite_raw_summary(
     """
     fields = decode_fields(blob)
     all_plain_uris = [uri_plain, *(u for u in extra_plain_uris if u and u != uri_plain)]
+    existing_f9 = [f for f in fields if f.field_number == 9]
+    for ef in existing_f9:
+        if ef.wire_type != 2:
+            raise ProtoWireError(f"raw_summary.field9 expected wire_type 2, got {ef.wire_type}")
+
     new_fields: list[WireField] = []
     saw_f9 = False
     saw_f17 = False
 
     for f in fields:
         if f.field_number == 9:
-            if f.wire_type != 2:
-                raise ProtoWireError(f"raw_summary.field9 expected wire_type 2, got {f.wire_type}")
             if not saw_f9:
-                updated_primary = _rewrite_workspace_submessage(
-                    f.payload, all_plain_uris[0], "raw_summary.field9"
+                new_fields.extend(
+                    _build_workspace_fields(existing_f9, 9, all_plain_uris, "raw_summary.field9")
                 )
-                new_fields.append(WireField(9, 2, f.raw_tag, updated_primary))
-                for extra_uri in all_plain_uris[1:]:
-                    new_fields.append(
-                        _make_msg_field(9, [_make_string_field(1, extra_uri), _make_string_field(3, "")])
-                    )
                 saw_f9 = True
         elif f.field_number == 17:
             if f.wire_type != 2:

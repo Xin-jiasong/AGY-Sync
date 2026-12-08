@@ -15,7 +15,7 @@ import uuid
 import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
 from .paths import (
@@ -43,6 +43,7 @@ from .safety import (
 
 BUNDLE_FORMAT_VERSION = 1
 _HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_FP_CACHE: dict[tuple[str, int, int], str] = {}
 _ANNOT_TITLE_RE = re.compile(r'title\s*:\s*"((?:\\.|[^"\\])*)"')
 
 
@@ -100,6 +101,39 @@ def _sha256_file(path: Path) -> str:
     digest = h.hexdigest()
     _HASH_CACHE[cache_key] = digest
     return digest
+
+
+def _logical_content_fingerprint(db_path: Path) -> str:
+    """Compute a project_id-independent fingerprint from trajectory_meta and steps table.
+
+    Remains identical across devices even after project_id is remapped in trajectory_metadata_blob.
+    """
+    if not db_path.exists():
+        return ""
+    st = db_path.stat()
+    cache_key = (str(db_path), st.st_mtime_ns, st.st_size)
+    cached = _FP_CACHE.get(cache_key)
+    if cached:
+        return cached
+    try:
+        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            h = hashlib.sha256()
+            tmeta = con.execute("SELECT trajectory_id, cascade_id FROM trajectory_meta ORDER BY trajectory_id").fetchall()
+            h.update(json.dumps(tmeta).encode("utf-8"))
+            cnt, max_idx = con.execute("SELECT COUNT(*), COALESCE(MAX(idx), -1) FROM steps").fetchone()
+            h.update(f"|steps:{cnt}:{max_idx}|".encode("utf-8"))
+            if max_idx >= 0:
+                last_row = con.execute("SELECT step_payload FROM steps WHERE idx = ?", (max_idx,)).fetchone()
+                if last_row and isinstance(last_row[0], bytes):
+                    h.update(last_row[0])
+            fp = h.hexdigest()[:32]
+        finally:
+            con.close()
+    except Exception:
+        fp = ""
+    _FP_CACHE[cache_key] = fp
+    return fp
 
 
 def _dir_size(path: Path) -> int:
@@ -333,6 +367,7 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
                 "db_size": db_size,
                 "brain_size": brain_size,
                 "db_sha256": _sha256_file(cdb) if (include_hashes and cdb.exists()) else "",
+                "content_fingerprint": _logical_content_fingerprint(cdb) if (include_hashes and cdb.exists()) else "",
             }
         )
     return result
@@ -516,9 +551,10 @@ def move_conversations(
         prepared_hub_bytes = upsert_agyhub_summaries(old_pb, hub_updates)
 
     # Phase 2: Create disambiguated snapshot and write atomically with auto-rollback on error
+    short_proj_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in target.name)[:32]
     snapshot = create_snapshot(
         paths,
-        action=f"move_to_{target.name}_{target.id[:8]}",
+        action=f"move_to_{short_proj_name}_{target.id[:8]}",
         conversation_ids=target_ids,
         include_brain=False,
         details=f"目标工作区: {target.name} ({target.id[:8]}) — {target.local_path}",
@@ -673,6 +709,7 @@ def export_bundle(
                     clean_db = tmp_root / f"{cid}.db"
                     _copy_sqlite_clean(cdb, clean_db)
                     db_sha = _sha256_file(clean_db)
+                    content_fp = _logical_content_fingerprint(clean_db)
                     zf.write(clean_db, arcname=f"conversations/{cid}.db")
 
                     # Annotation
@@ -698,15 +735,16 @@ def export_bundle(
                     except Exception:
                         uris = []
                     src_proj = projects.get(srow["project_id"] or "")
-                    src_uri = uris[0] if uris else (src_proj.folder_uri if src_proj else "")
-                    src_local_path = ""
-                    src_path_key = ""
-                    if src_uri:
+                    src_uris = uris if uris else (src_proj.folder_uris if src_proj else [])
+                    src_uri = src_uris[0] if src_uris else ""
+                    src_local_paths: list[str] = []
+                    for u in src_uris:
                         try:
-                            src_local_path = uri_to_windows_path(src_uri)
-                            src_path_key = normalize_windows_path_key(src_local_path)
+                            src_local_paths.append(uri_to_windows_path(u))
                         except ValueError:
-                            src_local_path = src_uri
+                            pass
+                    src_local_path = src_local_paths[0] if src_local_paths else src_uri
+                    src_path_key = normalize_windows_path_key(src_local_path) if src_local_paths else ""
 
                     flags = _parse_annotation_flags(afile)
                     manifest_convs.append(
@@ -716,10 +754,13 @@ def export_bundle(
                             "step_count": int(srow["step_count"] or 0),
                             "last_modified_time": str(srow["last_modified_time"] or ""),
                             "db_sha256": db_sha,
+                            "content_fingerprint": content_fp,
                             "source_project_id": srow["project_id"] or "",
                             "source_project_name": src_proj.name if src_proj else folder_basename(src_local_path),
                             "source_folder_uri": src_uri,
+                            "source_folder_uris": src_uris,
                             "source_local_path": src_local_path,
+                            "source_local_paths": src_local_paths,
                             "source_path_key": src_path_key,
                             "has_annotation": has_ann,
                             "brain_file_count": brain_count,
@@ -755,8 +796,17 @@ def export_bundle(
 def _validate_zip_safety(zf: zipfile.ZipFile) -> None:
     for info in zf.infolist():
         name = info.filename
-        if name.startswith("/") or name.startswith("\\") or ".." in Path(name).parts:
-            raise StoreError(f"压缩包包含非法路径: {name}")
+        if (
+            not name
+            or name.startswith("/")
+            or name.startswith("\\")
+            or "\x00" in name
+            or ":" in name
+            or bool(PureWindowsPath(name).drive)
+            or ".." in Path(name).parts
+            or ".." in PureWindowsPath(name).parts
+        ):
+            raise StoreError(f"压缩包包含非法路径（已拦截路径穿越/盘符前缀）: {name!r}")
 
 
 def inspect_bundle(paths: AntigravityPaths, bundle_path: Path) -> dict[str, Any]:
@@ -869,9 +919,10 @@ def import_bundle(
                 continue
 
             src_path = entry.get("source_local_path") or ""
+            src_paths = entry.get("source_local_paths") or ([src_path] if src_path else [])
             if auto_create_projects and src_path:
                 pending_creations[pkey] = (
-                    src_path,
+                    src_paths,
                     entry.get("source_project_name") or folder_basename(src_path),
                 )
             else:
@@ -892,15 +943,23 @@ def import_bundle(
 
             # Reserve UUIDs for any projects that need auto-registration so we can pre-compute blobs first
             planned_new_projects: dict[str, tuple[ProjectInfo, dict[str, Any], Path]] = {}
-            for pkey, (src_path, src_name) in pending_creations.items():
-                _, enc_uri = windows_path_to_uris(src_path)
-                clean_p = uri_to_windows_path(enc_uri)
+            for pkey, (src_paths_list, src_name) in pending_creations.items():
+                enc_uris: list[str] = []
+                clean_paths: list[str] = []
+                for sp in src_paths_list:
+                    _, eu = windows_path_to_uris(sp)
+                    cp = uri_to_windows_path(eu)
+                    if eu not in enc_uris:
+                        enc_uris.append(eu)
+                        clean_paths.append(cp)
+                clean_p = clean_paths[0]
+                enc_uri = enc_uris[0]
                 new_id = str(uuid.uuid4())
                 proj_name = (src_name or folder_basename(clean_p)).strip() or folder_basename(clean_p)
                 proj_payload = {
                     "id": new_id,
                     "name": proj_name,
-                    "projectResources": {"resources": [{"folderUri": enc_uri}]},
+                    "projectResources": {"resources": [{"folderUri": u} for u in enc_uris]},
                     "permissionGrants": {"v2Migrated": True},
                     "settings": {},
                     "isWorkspaceOnly": False,
@@ -913,8 +972,8 @@ def import_bundle(
                     path_key=normalize_windows_path_key(clean_p),
                     folder_name=folder_basename(clean_p),
                     exists_on_disk=Path(clean_p).exists(),
-                    folder_uris=[enc_uri],
-                    local_paths=[clean_p],
+                    folder_uris=enc_uris,
+                    local_paths=clean_paths,
                 )
                 pfile = paths.projects_dir / f"{new_id}.json"
                 planned_new_projects[pkey] = (pinfo, proj_payload, pfile)
@@ -1022,9 +1081,12 @@ def import_bundle(
                             if brain_members:
                                 tmp_brain = tmp_root / f"brain_{cid}"
                                 tmp_brain.mkdir(parents=True, exist_ok=True)
+                                tmp_brain_resolved = tmp_brain.resolve()
                                 for m in brain_members:
                                     rel = m[len(brain_prefix) :]
-                                    out_file = tmp_brain / rel
+                                    out_file = (tmp_brain / rel).resolve()
+                                    if not out_file.is_relative_to(tmp_brain_resolved):
+                                        raise StoreError(f"压缩包成员越出目标目录: {m!r}")
                                     out_file.parent.mkdir(parents=True, exist_ok=True)
                                     out_file.write_bytes(zf.read(m))
                                 if dst_brain.exists():
@@ -1115,13 +1177,18 @@ def _classify_pair(local_item: dict[str, Any] | None, remote_item: dict[str, Any
         return "only_remote"
     assert local_item and remote_item
 
+    l_steps = int(local_item.get("step_count") or 0)
+    r_steps = int(remote_item.get("step_count") or 0)
+    l_fp = local_item.get("content_fingerprint") or ""
+    r_fp = remote_item.get("content_fingerprint") or ""
+    if l_fp and r_fp and l_fp == r_fp and l_steps == r_steps:
+        return "synced"
+
     l_hash = local_item.get("db_sha256") or ""
     r_hash = remote_item.get("db_sha256") or ""
     if l_hash and r_hash and l_hash == r_hash:
         return "synced"
 
-    l_steps = int(local_item.get("step_count") or 0)
-    r_steps = int(remote_item.get("step_count") or 0)
     l_time = str(local_item.get("last_modified_time") or "")
     r_time = str(remote_item.get("last_modified_time") or "")
 

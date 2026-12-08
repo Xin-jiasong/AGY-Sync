@@ -1209,18 +1209,19 @@ function openRollbackModal(preview) {
   }
 
   const canSurg = Boolean(preview.can_surgical);
+  const recFull = preview.recommended_mode === "full";
   html += `
     <label class="mode-option">
-      <input type="radio" name="rollbackMode" value="surgical" ${canSurg ? "checked" : "disabled"} />
+      <input type="radio" name="rollbackMode" value="surgical" ${canSurg && !recFull ? "checked" : ""} ${canSurg ? "" : "disabled"} />
       <div>
-        <strong>行级精准回滚（推荐）</strong>
+        <strong>行级精准回滚${recFull ? "" : "（推荐）"}</strong>
         <div class="muted">仅还原该快照涉及的 ${preview.target_conversation_ids.length} 条对话及其索引行，完全不影响快照之后新建或更新的其他对话。</div>
       </div>
     </label>
     <label class="mode-option">
-      <input type="radio" name="rollbackMode" value="full" ${canSurg ? "" : "checked"} />
+      <input type="radio" name="rollbackMode" value="full" ${!canSurg || recFull ? "checked" : ""} />
       <div>
-        <strong>整文件完全回滚（高风险）</strong>
+        <strong>整文件完全回滚${recFull ? "（推荐：完整撤销此前整文件回滚）" : "（高风险）"}</strong>
         <div class="muted">将整个 conversation_summaries.db 与 agyhub_summaries_proto.pb 整文件覆盖回快照时刻。</div>
       </div>
     </label>
@@ -1287,7 +1288,7 @@ function initEvents() {
     try {
       const res = await apiJson("/api/pin/rotate", { method: "POST" });
       document.getElementById("localPin").textContent = res.pin;
-      toast(`已生成新的配对 PIN：${res.pin}`);
+      toast(`已生成新的配对 PIN：${res.pin}（原有局域网令牌已吊销）`);
     } catch (err) {
       toast(err.message, "err");
     }
