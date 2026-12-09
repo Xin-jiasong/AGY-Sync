@@ -324,6 +324,9 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
             return True
 
         def _handle_error(self, exc: Exception) -> None:
+            if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+                # Client closed connection early (e.g. browser reload/abort); ignore silently
+                return
             if isinstance(exc, SafetyError):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
             elif isinstance(exc, PayloadTooLargeError):

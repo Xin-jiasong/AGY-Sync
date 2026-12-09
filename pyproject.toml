@@ -5,10 +5,32 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agy-sync"
 version = "0.1.0"
-description = "Standalone Windows tool to move Antigravity conversations across workspaces and selectively sync them over LAN or offline archives."
+description = "Standalone Windows tool to move Antigravity conversations across workspaces, browse history, and selectively sync over LAN or offline archives."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
+authors = [
+    { name = "Xin-jiasong" },
+    { name = "Antigravity (Google DeepMind)" },
+]
+keywords = ["antigravity", "sync", "backup", "lan", "sqlite", "protobuf", "windows"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Xin-jiasong/AGY-Sync"
+Repository = "https://github.com/Xin-jiasong/AGY-Sync"
+Issues = "https://github.com/Xin-jiasong/AGY-Sync/issues"
 
 [project.scripts]
 agy-sync = "agy_sync.cli:main"
