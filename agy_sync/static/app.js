@@ -1,14 +1,15 @@
 const state = {
   status: null,
-  moveViewMode: "grouped", // "grouped" | "flat"
+  moveViewMode: "grouped", // "grouped" | "fork" | "flat"
   moveCollapsedGroups: new Set(),
   moveSelected: new Set(),
   // Session browser
-  sessViewMode: "grouped",
+  sessViewMode: "grouped", // "grouped" | "fork" | "flat"
   sessCollapsedGroups: new Set(),
+  sessExpandedChildren: new Set(),
   sessActiveId: null,
   sessDetail: null,
-  sessPane: "timeline", // "timeline" | "artifacts"
+  sessPane: "timeline", // "timeline" | "artifacts" | "children"
   sessActiveArtifact: null,
   sessFtsMap: null, // Map<conv_id, snippet> when search active
   // Archive
@@ -17,11 +18,17 @@ const state = {
   impItems: [],
   impSelected: new Set(),
   impOverrides: {},
-  // LAN sync
+  // LAN sync (dual-pane aligned)
   lanPeer: null,
+  lanVersionCheck: null,
+  lanLocalDeviceName: "",
+  lanLocalProjects: [],
   lanDiff: [],
   lanFilter: "all",
-  lanSelected: new Set(),
+  lanViewMode: "grouped", // "grouped" | "fork" | "flat"
+  lanCollapsedGroups: new Set(),
+  lanPushSelected: new Set(),
+  lanPullSelected: new Set(),
   // Rollback modal
   pendingRollbackPreview: null,
 };
@@ -31,8 +38,8 @@ const LOCAL_CSRF = document.querySelector('meta[name="agy-csrf"]')?.content || "
 const DIFF_LABELS = {
   only_remote: "仅对端",
   only_local: "仅本端",
-  remote_newer: "对端较新",
-  local_newer: "本端较新",
+  remote_newer: "← 对端较新",
+  local_newer: "本端较新 →",
   synced: "已一致",
   conflict: "双端冲突",
 };
@@ -188,6 +195,100 @@ function renderMarkdown(md, highlightTerm = "") {
   return out.join("\n").replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[Number(idx)] || "");
 }
 
+function isMainConversation(c) {
+  return Boolean(c) && !c.is_subagent && !c.parent_conversation_id;
+}
+
+function getChildSummary(c) {
+  if (!c) return { total: 0, subagentCount: 0, sideQCount: 0, tooltip: "" };
+  const sub = Number(c.subagent_count ?? c.subagent_ids?.length ?? 0);
+  const sq = Number(c.side_question_count ?? c.side_question_ids?.length ?? 0);
+  const childrenLen = Array.isArray(c.children) ? c.children.length : 0;
+  const legacyLen = Array.isArray(c.child_ids) ? c.child_ids.length : 0;
+  const total = Math.max(sub + sq, childrenLen, legacyLen);
+  const parts = [];
+  if (sub > 0) parts.push(`${sub} 个 SubAgent`);
+  if (sq > 0) parts.push(`${sq} 个侧边提问 (/btw)`);
+  if (!parts.length && total > 0) parts.push(`${total} 个子对话`);
+  return { total, subagentCount: sub, sideQCount: sq, tooltip: parts.join("，") };
+}
+
+function buildForkTreeRows(items, getId, getForkParentId, getTime, allTitleMap = null) {
+  const byId = new Map();
+  for (const it of items) {
+    byId.set(getId(it), it);
+  }
+
+  const childrenMap = new Map();
+  const roots = [];
+  for (const it of items) {
+    const id = getId(it);
+    const pid = getForkParentId(it) || "";
+    if (pid && pid !== id && byId.has(pid)) {
+      if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+      childrenMap.get(pid).push(it);
+    } else {
+      roots.push(it);
+    }
+  }
+
+  // Sort roots newest-first; sort fork children chronologically (oldest fork first)
+  roots.sort((a, b) => String(getTime(b) || "").localeCompare(String(getTime(a) || "")));
+  for (const arr of childrenMap.values()) {
+    arr.sort((a, b) => String(getTime(a) || "").localeCompare(String(getTime(b) || "")));
+  }
+
+  const rows = [];
+  const visited = new Set();
+
+  function walk(it, depth, isLast, ancestorHasNext) {
+    const id = getId(it);
+    if (visited.has(id)) return;
+    visited.add(id);
+
+    const pid = getForkParentId(it) || "";
+    let externalParentTitle = "";
+    if (depth === 0 && pid && !byId.has(pid)) {
+      externalParentTitle = allTitleMap?.get(pid) || pid.slice(0, 8);
+    }
+
+    rows.push({
+      item: it,
+      depth,
+      isLast,
+      ancestorHasNext: [...ancestorHasNext],
+      externalParentTitle,
+    });
+
+    const kids = childrenMap.get(id) || [];
+    kids.forEach((child, idx) => {
+      const childIsLast = idx === kids.length - 1;
+      const nextAnc = depth === 0 ? [] : [...ancestorHasNext, !isLast];
+      walk(child, depth + 1, childIsLast, nextAnc);
+    });
+  }
+
+  roots.forEach((r, idx) => walk(r, 0, idx === roots.length - 1, []));
+
+  // Safety net: if a cycle existed in data, emit any unvisited items as roots
+  for (const it of items) {
+    if (!visited.has(getId(it))) {
+      walk(it, 0, true, []);
+    }
+  }
+  return rows;
+}
+
+function renderForkPrefixHtml(treeMeta) {
+  if (!treeMeta || treeMeta.depth <= 0) return "";
+  let prefix = "";
+  for (const hasNext of treeMeta.ancestorHasNext || []) {
+    prefix += hasNext ? "│  " : "   ";
+  }
+  prefix += treeMeta.isLast ? "└─ " : "├─ ";
+  return `<span class="fork-prefix" title="Fork 分支对话">${esc(prefix)}</span>`;
+}
+
 function groupConversationsByWorkspace(convs) {
   const groups = new Map();
   for (const c of convs) {
@@ -220,7 +321,7 @@ async function refreshStatus() {
     renderSessionList();
     renderExportTable();
     renderPeersDropdown(data.peers);
-    renderSnapshots(data.snapshots);
+    renderSnapshots(data.snapshots, data.snapshots_total_size);
   } catch (err) {
     toast(err.message, "err");
   }
@@ -232,6 +333,21 @@ function renderHeader(data) {
   document.getElementById("localPin").textContent = data.pin || "------";
   document.getElementById("backupRootPath").textContent = data.backup_root || "";
   document.getElementById("snapCountBadge").textContent = String((data.snapshots || []).length);
+
+  const verEl = document.getElementById("localVerText");
+  if (verEl) {
+    const agyVer = data.antigravity_version ? `AGY v${data.antigravity_version}` : "AGY 未知";
+    verEl.textContent = `${agyVer} · Sync v${data.version || ""}`;
+  }
+
+  const totalEl = document.getElementById("snapTotalSize");
+  if (totalEl) {
+    totalEl.textContent = fmtSize(data.snapshots_total_size || 0);
+  }
+  const maxInp = document.getElementById("settingMaxSnapshots");
+  if (maxInp && data.settings && document.activeElement !== maxInp) {
+    maxInp.value = String(data.settings.max_snapshots ?? 20);
+  }
 
   const pill = document.getElementById("agyStatusPill");
   const runBanner = document.getElementById("runningBanner");
@@ -297,9 +413,9 @@ function renderProjectSelectors(projects) {
   sessFilterSel.value = prevSess;
 }
 
-// ---------- Tab 1: Workspace Move (Flat & Grouped + Smart Button) ----------
+// ---------- Tab 1: Workspace Move (Flat, Grouped & Fork Tree + Smart Button) ----------
 function getFilteredMoveConvs() {
-  const convs = (state.status?.conversations || []).filter((c) => !c.parent_conversation_id);
+  const convs = (state.status?.conversations || []).filter(isMainConversation);
   const projId = document.getElementById("moveFilterProject").value;
   const q = document.getElementById("moveSearch").value.trim().toLowerCase();
   return convs.filter((c) => {
@@ -311,21 +427,34 @@ function getFilteredMoveConvs() {
   });
 }
 
-function buildMoveRowHtml(c, showWorkspaceCol) {
+function buildMoveRowHtml(c, showWorkspaceCol, treeMeta = null) {
   const checked = state.moveSelected.has(c.conversation_id) ? "checked" : "";
+  const childSum = getChildSummary(c);
+  const forkTag =
+    treeMeta && treeMeta.depth > 0
+      ? `<span class="tag-fork">Fork</span>`
+      : treeMeta?.externalParentTitle
+      ? `<span class="tag-fork" title="分支自 ${esc(treeMeta.externalParentTitle)}">⑂ 分支自 ${esc(treeMeta.externalParentTitle.slice(0, 14))}</span>`
+      : !treeMeta && c.fork_parent_id
+      ? `<span class="tag-fork" title="由 ${esc(c.fork_parent_id)} Fork 而来">⑂ Fork</span>`
+      : "";
   const tags = [
     c.pinned ? `<span class="tag-mini">置顶</span>` : "",
     c.archived ? `<span class="tag-mini">归档</span>` : "",
-    c.child_ids?.length ? `<span class="tag-mini">+${c.child_ids.length} 子对话</span>` : "",
+    forkTag,
+    childSum.total > 0
+      ? `<span class="tag-mini" title="${esc(childSum.tooltip)}">+${childSum.total} 子对话</span>`
+      : "",
   ].join("");
   const wsTd = showWorkspaceCol
     ? `<td><span class="ws-badge">${esc(c.project_name)}</span><div class="ws-path">${esc(c.local_path)}</div></td>`
     : "";
+  const prefixHtml = renderForkPrefixHtml(treeMeta);
   return `
     <tr>
       <td class="col-check"><input type="checkbox" class="move-cb" data-id="${esc(c.conversation_id)}" ${checked} /></td>
       <td>
-        <div class="conv-title">${esc(c.title)}${tags}</div>
+        <div class="conv-title">${prefixHtml}${esc(c.title)}${tags}</div>
         <div class="conv-id">${esc(c.conversation_id)}</div>
       </td>
       ${wsTd}
@@ -370,13 +499,27 @@ function renderMoveView() {
   const flatWrap = document.getElementById("moveFlatWrap");
   const groupedWrap = document.getElementById("moveGroupedWrap");
 
-  if (state.moveViewMode === "flat") {
+  if (state.moveViewMode === "flat" || state.moveViewMode === "fork") {
     flatWrap.classList.remove("hidden");
     groupedWrap.classList.add("hidden");
     const tbody = document.getElementById("moveTableBody");
-    tbody.innerHTML = list.length
-      ? list.map((c) => buildMoveRowHtml(c, true)).join("")
-      : `<tr><td colspan="7" class="empty-cell">没有匹配的本地对话</td></tr>`;
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">没有匹配的本地对话</td></tr>`;
+    } else if (state.moveViewMode === "fork") {
+      const titleMap = new Map(
+        (state.status?.conversations || []).map((x) => [x.conversation_id, x.title])
+      );
+      const treeRows = buildForkTreeRows(
+        list,
+        (c) => c.conversation_id,
+        (c) => c.fork_parent_id,
+        (c) => c.last_modified_time,
+        titleMap
+      );
+      tbody.innerHTML = treeRows.map((row) => buildMoveRowHtml(row.item, true, row)).join("");
+    } else {
+      tbody.innerHTML = list.map((c) => buildMoveRowHtml(c, true, null)).join("");
+    }
     bindMoveRowHandlers(tbody);
   } else {
     flatWrap.classList.add("hidden");
@@ -500,7 +643,7 @@ function updateMoveButtons() {
 
 // ---------- Tab 2: CC Switch-style Session Browser ----------
 function getFilteredSessions() {
-  const all = (state.status?.conversations || []).filter((c) => !c.parent_conversation_id);
+  const all = (state.status?.conversations || []).filter(isMainConversation);
   const projId = document.getElementById("sessFilterProject").value;
   const q = document.getElementById("sessSearch").value.trim().toLowerCase();
 
@@ -508,25 +651,83 @@ function getFilteredSessions() {
     if (projId && c.project_id !== projId) return false;
     if (!q) return true;
     if (state.sessFtsMap && state.sessFtsMap.has(c.conversation_id)) return true;
-    return (
+    if (
       c.title.toLowerCase().includes(q) ||
       c.conversation_id.toLowerCase().includes(q) ||
       c.project_name.toLowerCase().includes(q)
+    ) {
+      return true;
+    }
+    return (c.children || []).some(
+      (ch) =>
+        (ch.title || "").toLowerCase().includes(q) ||
+        (ch.conversation_id || "").toLowerCase().includes(q)
     );
   });
 }
 
-function buildSessItemHtml(c) {
+function buildSessItemHtml(c, treeMeta = null) {
   const active = state.sessActiveId === c.conversation_id ? "active" : "";
   const snip = state.sessFtsMap?.get(c.conversation_id) || "";
-  return `
-    <div class="sess-item ${active}" data-id="${esc(c.conversation_id)}">
-      <div class="sess-item-title">${esc(c.title)}</div>
-      <div class="sess-item-meta">
-        <span>${esc(c.project_name)} · ${c.step_count} 步</span>
-        <span>${fmtTime(c.last_modified_time)}</span>
+  const children = c.children || [];
+  const childSum = getChildSummary(c);
+  const hasActiveChild = children.some((ch) => ch.conversation_id === state.sessActiveId);
+  const expanded = state.sessExpandedChildren.has(c.conversation_id) || hasActiveChild;
+  const prefixHtml = renderForkPrefixHtml(treeMeta);
+  const forkChip =
+    treeMeta && treeMeta.depth > 0
+      ? `<span class="tag-fork">Fork</span>`
+      : treeMeta?.externalParentTitle
+      ? `<span class="tag-fork" title="分支自 ${esc(treeMeta.externalParentTitle)}">⑂</span>`
+      : !treeMeta && c.fork_parent_id
+      ? `<span class="tag-fork" title="Fork 分支对话">⑂</span>`
+      : "";
+
+  const childToggleHtml =
+    childSum.total > 0
+      ? `<button type="button" class="sess-children-toggle" data-parent-id="${esc(c.conversation_id)}" title="${esc(childSum.tooltip)}">+${childSum.total} 子对话 ${expanded ? "▾" : "▸"}</button>`
+      : "";
+
+  let childrenHtml = "";
+  if (expanded && children.length > 0) {
+    childrenHtml = `
+      <div class="sess-children-list">
+        ${children
+          .map((ch) => {
+            const chActive = state.sessActiveId === ch.conversation_id ? "active" : "";
+            const isBtw = ch.child_type === "side_question";
+            const badge = isBtw
+              ? `<span class="tag-btw">侧边提问</span>`
+              : `<span class="tag-subagent">SubAgent</span>`;
+            return `
+              <div class="sess-child-item ${chActive}" data-id="${esc(ch.conversation_id)}" title="${esc(ch.title)}">
+                <div class="sess-child-head">
+                  ${badge}
+                  <span class="sess-child-title">${esc(ch.title || ch.conversation_id.slice(0, 8))}</span>
+                </div>
+                <div class="sess-child-meta">
+                  <span>${ch.step_count || 0} 步</span>
+                  <span>${fmtTime(ch.last_modified_time)}</span>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
       </div>
-      ${snip ? `<div class="sess-snippet">${esc(snip)}</div>` : ""}
+    `;
+  }
+
+  return `
+    <div class="sess-item-wrap">
+      <div class="sess-item ${active}" data-id="${esc(c.conversation_id)}">
+        <div class="sess-item-title">${prefixHtml}${esc(c.title)}${forkChip}</div>
+        <div class="sess-item-meta">
+          <span>${esc(c.project_name)} · ${c.step_count} 步${childToggleHtml}</span>
+          <span>${fmtTime(c.last_modified_time)}</span>
+        </div>
+        ${snip ? `<div class="sess-snippet">${esc(snip)}</div>` : ""}
+      </div>
+      ${childrenHtml}
     </div>
   `;
 }
@@ -545,7 +746,19 @@ function renderSessionList() {
   }
 
   if (state.sessViewMode === "flat") {
-    wrap.innerHTML = list.map(buildSessItemHtml).join("");
+    wrap.innerHTML = list.map((c) => buildSessItemHtml(c, null)).join("");
+  } else if (state.sessViewMode === "fork") {
+    const titleMap = new Map(
+      (state.status?.conversations || []).map((x) => [x.conversation_id, x.title])
+    );
+    const treeRows = buildForkTreeRows(
+      list,
+      (c) => c.conversation_id,
+      (c) => c.fork_parent_id,
+      (c) => c.last_modified_time,
+      titleMap
+    );
+    wrap.innerHTML = treeRows.map((row) => buildSessItemHtml(row.item, row)).join("");
   } else {
     const groups = groupConversationsByWorkspace(list);
     wrap.innerHTML = groups
@@ -557,7 +770,7 @@ function renderSessionList() {
               <span>${collapsed ? "▸" : "▾"} ${esc(g.project_name)}</span>
               <span class="muted">${g.items.length}</span>
             </div>
-            ${collapsed ? "" : g.items.map(buildSessItemHtml).join("")}
+            ${collapsed ? "" : g.items.map((c) => buildSessItemHtml(c, null)).join("")}
           </div>
         `;
       })
@@ -573,8 +786,25 @@ function renderSessionList() {
     });
   }
 
+  wrap.querySelectorAll(".sess-children-toggle").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const pid = btn.dataset.parentId;
+      if (state.sessExpandedChildren.has(pid)) state.sessExpandedChildren.delete(pid);
+      else state.sessExpandedChildren.add(pid);
+      renderSessionList();
+    });
+  });
+
   wrap.querySelectorAll(".sess-item").forEach((el) => {
     el.addEventListener("click", () => openSessionDetail(el.dataset.id));
+  });
+
+  wrap.querySelectorAll(".sess-child-item").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openSessionDetail(el.dataset.id);
+    });
   });
 }
 
@@ -609,6 +839,40 @@ function renderSessionDetail() {
   document.getElementById("sessMetaPath").textContent = c.local_path || "-";
   document.getElementById("sessMetaId").textContent = c.conversation_id;
 
+  // Context banner for child conversations (SubAgent / /btw) or Forked conversations
+  const ctxBanner = document.getElementById("sessContextBanner");
+  const ctxParts = [];
+  if (c.child_type === "side_question") {
+    ctxParts.push(`<span class="tag-btw">/btw 侧边提问</span>`);
+    if (c.parent_conversation_id) {
+      ctxParts.push(
+        `<button type="button" class="context-link-btn" data-jump-id="${esc(c.parent_conversation_id)}">← 返回主对话：${esc(c.parent_title || c.parent_conversation_id.slice(0, 8))}</button>`
+      );
+    }
+  } else if (c.child_type === "subagent") {
+    ctxParts.push(`<span class="tag-subagent">SubAgent 子代理</span>`);
+    if (c.parent_conversation_id) {
+      ctxParts.push(
+        `<button type="button" class="context-link-btn" data-jump-id="${esc(c.parent_conversation_id)}">← 返回主对话：${esc(c.parent_title || c.parent_conversation_id.slice(0, 8))}</button>`
+      );
+    }
+  }
+  if (c.fork_parent_id) {
+    ctxParts.push(
+      `<button type="button" class="context-link-btn" data-jump-id="${esc(c.fork_parent_id)}">⑂ 分支自：${esc(c.fork_parent_title || c.fork_parent_id.slice(0, 8))}</button>`
+    );
+  }
+  if (ctxParts.length) {
+    ctxBanner.innerHTML = ctxParts.join("");
+    ctxBanner.classList.remove("hidden");
+    ctxBanner.querySelectorAll(".context-link-btn").forEach((btn) => {
+      btn.addEventListener("click", () => openSessionDetail(btn.dataset.jumpId));
+    });
+  } else {
+    ctxBanner.innerHTML = "";
+    ctxBanner.classList.add("hidden");
+  }
+
   const modelTxt = st.models?.length ? ` · 模型: ${st.models.join(", ")}` : "";
   const tokTxt =
     st.total_input_tokens || st.total_output_tokens
@@ -618,6 +882,7 @@ function renderSessionDetail() {
     `${st.user_turns} 轮提问 · ${st.tool_calls_count} 次工具调用${modelTxt}${tokTxt}`;
 
   document.getElementById("sessArtifactCount").textContent = String((d.artifacts || []).length);
+  document.getElementById("sessChildCount").textContent = String((c.children || []).length);
 
   const retCount = st.retracted_count || 0;
   document.getElementById("retractedCountTag").textContent = retCount > 0 ? `(${retCount})` : "";
@@ -627,16 +892,60 @@ function renderSessionDetail() {
     b.classList.toggle("active", b.dataset.pane === state.sessPane);
   });
   const isTimeline = state.sessPane === "timeline";
+  const isArtifacts = state.sessPane === "artifacts";
+  const isChildren = state.sessPane === "children";
   document.getElementById("sessTimelineWrap").classList.toggle("hidden", !isTimeline);
   document.getElementById("sessTimelineToggles").classList.toggle("hidden", !isTimeline);
   document.getElementById("sessInChatSearch").classList.toggle("hidden", !isTimeline);
-  document.getElementById("sessArtifactsPane").classList.toggle("hidden", isTimeline);
+  document.getElementById("sessArtifactsPane").classList.toggle("hidden", !isArtifacts);
+  document.getElementById("sessChildrenPane").classList.toggle("hidden", !isChildren);
 
   if (isTimeline) {
     renderSessionTimeline();
-  } else {
+  } else if (isArtifacts) {
     renderSessionArtifacts();
+  } else {
+    renderSessionChildren();
   }
+}
+
+function renderSessionChildren() {
+  const pane = document.getElementById("sessChildrenPane");
+  const children = state.sessDetail?.conversation?.children || [];
+  if (!children.length) {
+    pane.innerHTML = `<div class="empty-cell">该对话没有关联的 SubAgent 或 /btw 侧边提问子对话</div>`;
+    return;
+  }
+  pane.innerHTML = children
+    .map((ch) => {
+      const isBtw = ch.child_type === "side_question";
+      const badge = isBtw
+        ? `<span class="tag-btw">/btw 侧边提问</span>`
+        : `<span class="tag-subagent">SubAgent${ch.agent_name ? ` · ${esc(ch.agent_name)}` : ""}</span>`;
+      return `
+        <div class="child-detail-card">
+          <div class="child-detail-info">
+            <div class="child-detail-title">
+              ${badge}
+              <span>${esc(ch.title || ch.conversation_id)}</span>
+            </div>
+            <div class="child-detail-meta">
+              <code>${esc(ch.conversation_id)}</code> · ${ch.step_count || 0} 步 · ${fmtSize(ch.db_size_bytes || 0)} · ${fmtTime(ch.last_modified_time)}
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs btn-open-child" data-id="${esc(ch.conversation_id)}">查看内容</button>
+        </div>
+      `;
+    })
+    .join("");
+
+  pane.querySelectorAll(".btn-open-child").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const parentId = state.sessDetail?.conversation?.conversation_id;
+      if (parentId) state.sessExpandedChildren.add(parentId);
+      openSessionDetail(btn.dataset.id);
+    });
+  });
 }
 
 function updateActiveTurnNode() {
@@ -740,7 +1049,7 @@ function renderSessionTimeline() {
 
   for (const m of d.messages || []) {
     if (m.retracted && !showRetracted) continue;
-    if (m.role === "system" && !showSystem) continue;
+    if (m.role === "system" && !showSystem && !m.is_subagent_prompt) continue;
     if (m.role === "tool" && !showTools) continue;
     if (m.role === "assistant") {
       const hasBody = Boolean(m.content);
@@ -783,7 +1092,11 @@ function renderSessionTimeline() {
         ? `助手${m.model ? ` · ${m.model}` : ""}`
         : m.role === "tool"
         ? "工具输出"
+        : m.is_subagent_prompt
+        ? "SubAgent 任务指令"
         : "系统消息";
+
+    const cardRoleClass = m.is_subagent_prompt ? "role-subagent-prompt" : `role-${esc(m.role)}`;
 
     const retractedBadge = m.retracted ? `<span class="retracted-badge">已撤回</span>` : "";
 
@@ -822,7 +1135,7 @@ function renderSessionTimeline() {
     }
 
     blocks.push(`
-      <article class="msg-card role-${esc(m.role)} ${m.retracted ? "is-retracted" : ""}" ${turnAttrs}>
+      <article class="msg-card ${cardRoleClass} ${m.retracted ? "is-retracted" : ""}" ${turnAttrs}>
         <div class="msg-head">
           <div><span class="msg-role-tag">${esc(roleLabel)}</span>${retractedBadge}</div>
           <span class="muted">Step #${m.step_index}${m.created_at ? ` · ${fmtTime(m.created_at)}` : ""}</span>
@@ -891,7 +1204,7 @@ async function loadArtifactContent(convId, filename) {
   }
 }
 
-// ---------- Tab 3: LAN Sync ----------
+// ---------- Tab 3: LAN Sync (Dual-Pane Side-by-Side Aligned View) ----------
 function renderPeersDropdown(peers) {
   const sel = document.getElementById("lanPeerSelect");
   const prev = sel.value;
@@ -919,10 +1232,14 @@ async function connectLanPeer() {
       body: JSON.stringify({ host, port, pin }),
     });
     state.lanPeer = res.peer;
+    state.lanVersionCheck = res.version_check || null;
+    state.lanLocalDeviceName = res.local_device_name || state.status?.device_name || "本端";
+    state.lanLocalProjects = res.local_projects || state.status?.projects || [];
     state.lanDiff = res.diff || [];
-    state.lanSelected.clear();
+    state.lanPushSelected.clear();
+    state.lanPullSelected.clear();
     renderLanPeerStatus();
-    renderLanTable();
+    renderLanDualView();
     document.getElementById("lanDiffSection").classList.remove("hidden");
     toast(`已连接对端设备：${res.peer.device_name}（共比对 ${state.lanDiff.length} 条对话）`);
   } catch (err) {
@@ -933,18 +1250,46 @@ async function connectLanPeer() {
 function renderLanPeerStatus() {
   const p = state.lanPeer;
   const box = document.getElementById("lanPeerStatus");
+  const warnBox = document.getElementById("lanVersionWarn");
   if (!p) {
     box.classList.add("hidden");
+    warnBox.classList.add("hidden");
     return;
   }
   box.classList.remove("hidden");
   const agyTxt = p.antigravity_running
     ? `<span style="color:#fca5a5;font-weight:700;">⚠ 对端 Antigravity 仍在运行（需关闭后才能推送/拉取）</span>`
     : `<span style="color:#34d399;font-weight:700;">✔ 对端 Antigravity 已关闭（可安全同步）</span>`;
+  const peerAgyVer = p.antigravity_version ? `AGY v${esc(p.antigravity_version)}` : "AGY 版本未知";
+  const peerSyncVer = p.agy_sync_version ? `Sync v${esc(p.agy_sync_version)}` : "";
   box.innerHTML = `
-    <div>已连接：<strong>${esc(p.device_name)}</strong> (<code>${esc(p.host)}:${p.port}</code>) · 对端工作区 ${p.projects?.length || 0} 个</div>
+    <div>
+      已连接：<strong>${esc(p.device_name)}</strong> (<code>${esc(p.host)}:${p.port}</code>) ·
+      <span class="tag-version">${peerAgyVer}${peerSyncVer ? ` · ${peerSyncVer}` : ""}</span> ·
+      对端工作区 ${p.projects?.length || 0} 个
+    </div>
     <div>${agyTxt}</div>
   `;
+
+  const vc = state.lanVersionCheck;
+  const warnings = [];
+  if (vc && vc.antigravity_match === false) {
+    warnings.push(
+      `Antigravity 客户端版本不一致：本端 <strong>v${esc(vc.local_antigravity_version)}</strong> vs 对端 <strong>v${esc(vc.remote_antigravity_version)}</strong>`
+    );
+  }
+  if (vc && vc.agy_sync_match === false) {
+    warnings.push(
+      `AGY-Sync 版本不一致：本端 <strong>v${esc(vc.local_agy_sync_version)}</strong> vs 对端 <strong>v${esc(vc.remote_agy_sync_version)}</strong>`
+    );
+  }
+  if (warnings.length) {
+    warnBox.innerHTML = `⚠ <strong>版本差异提示：</strong>${warnings.join("；")}。此提示仅作兼容性提醒，您仍可正常执行同步。`;
+    warnBox.classList.remove("hidden");
+  } else {
+    warnBox.classList.add("hidden");
+    warnBox.innerHTML = "";
+  }
 }
 
 function getFilteredLanDiff() {
@@ -955,64 +1300,298 @@ function getFilteredLanDiff() {
     } else if (state.lanFilter !== "all" && item.status !== state.lanFilter) {
       return false;
     }
-    if (q && !item.title.toLowerCase().includes(q) && !item.conversation_id.toLowerCase().includes(q)) {
-      return false;
+    if (q) {
+      const hay = [
+        item.title || "",
+        item.conversation_id || "",
+        item.project_name || "",
+        item.local_path || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
     }
     return true;
   });
 }
 
-function renderLanTable() {
+function buildLanSideCardHtml(conv, side, itemStatus, treeMeta = null) {
+  if (!conv) {
+    return `<div class="lan-empty-slot">${side === "local" ? "本端无此对话" : "对端无此对话"}</div>`;
+  }
+  const cid = conv.conversation_id;
+  const isPush = side === "local";
+  const selected = isPush ? state.lanPushSelected.has(cid) : state.lanPullSelected.has(cid);
+  const cbClass = isPush ? "lan-push-cb" : "lan-pull-cb";
+  const cardSelClass = selected ? (isPush ? "selected-push" : "selected") : "";
+  const childSum = getChildSummary(conv);
+  const prefixHtml = renderForkPrefixHtml(treeMeta);
+  const forkChip =
+    treeMeta && treeMeta.depth > 0
+      ? `<span class="tag-fork">Fork</span>`
+      : treeMeta?.externalParentTitle
+      ? `<span class="tag-fork" title="分支自 ${esc(treeMeta.externalParentTitle)}">⑂</span>`
+      : !treeMeta && conv.fork_parent_id
+      ? `<span class="tag-fork">⑂</span>`
+      : "";
+  const childTag =
+    childSum.total > 0
+      ? `<span class="tag-mini" title="${esc(childSum.tooltip)}">+${childSum.total} 子对话</span>`
+      : "";
+  const sizeVal = (conv.db_size || 0) + (conv.brain_size || 0);
+
+  return `
+    <label class="lan-conv-card ${cardSelClass}">
+      <input type="checkbox" class="${cbClass}" data-id="${esc(cid)}" ${selected ? "checked" : ""} />
+      <div class="lan-conv-body">
+        <div class="lan-conv-title">${prefixHtml}${esc(conv.title || "(无标题对话)")}${forkChip}${childTag}</div>
+        <div class="lan-conv-meta">
+          <span>${conv.step_count || 0} 步 · ${fmtSize(sizeVal)} · <code>${esc(cid.slice(0, 8))}</code></span>
+          <span>${fmtTime(conv.last_modified_time)}</span>
+        </div>
+      </div>
+    </label>
+  `;
+}
+
+function buildLanPairRowHtml(item, treeMeta = null) {
+  const leftHtml = buildLanSideCardHtml(item.local, "local", item.status, treeMeta);
+  const rightHtml = buildLanSideCardHtml(item.remote, "remote", item.status, treeMeta);
+  const statusLabel = DIFF_LABELS[item.status] || item.status;
+  return `
+    <div class="lan-pair-row">
+      <div class="lan-cell">${leftHtml}</div>
+      <div class="lan-cell-mid">
+        <span class="diff-badge diff-${esc(item.status)}">${esc(statusLabel)}</span>
+      </div>
+      <div class="lan-cell">${rightHtml}</div>
+    </div>
+  `;
+}
+
+function sortLanPairedFirst(items) {
+  const rank = (it) => {
+    if (it.local && it.remote) return 0; // paired rows first!
+    if (it.local) return 1;
+    return 2;
+  };
+  return [...items].sort((a, b) => {
+    const r = rank(a) - rank(b);
+    if (r !== 0) return r;
+    const ta = a.local?.last_modified_time || a.remote?.last_modified_time || "";
+    const tb = b.local?.last_modified_time || b.remote?.last_modified_time || "";
+    return tb.localeCompare(ta);
+  });
+}
+
+function renderLanDualView() {
   const list = getFilteredLanDiff();
-  const tbody = document.getElementById("lanTableBody");
+  const body = document.getElementById("lanDualBody");
+  const localCount = list.filter((x) => Boolean(x.local)).length;
+  const remoteCount = list.filter((x) => Boolean(x.remote)).length;
+
+  document.getElementById("lanLocalColTitle").textContent = `💻 本端 · ${state.lanLocalDeviceName || "本机"}`;
+  document.getElementById("lanRemoteColTitle").textContent = `🌐 对端 · ${state.lanPeer?.device_name || "对端"}`;
+  document.getElementById("lanLocalColMeta").textContent = `${localCount} 条`;
+  document.getElementById("lanRemoteColMeta").textContent = `${remoteCount} 条`;
+
   if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">当前筛选条件下无对话</td></tr>`;
+    body.innerHTML = `<div class="empty-cell">当前筛选条件下无对话</div>`;
+    syncLanHeaderCheckboxes(list);
+    updateLanButtons();
+    return;
+  }
+
+  if (state.lanViewMode === "flat") {
+    const ordered = sortLanPairedFirst(list);
+    body.innerHTML = `<div class="lan-ws-group">${ordered.map((it) => buildLanPairRowHtml(it, null)).join("")}</div>`;
+  } else if (state.lanViewMode === "fork") {
+    const titleMap = new Map(state.lanDiff.map((x) => [x.conversation_id, x.title]));
+    const treeRows = buildForkTreeRows(
+      list,
+      (x) => x.conversation_id,
+      (x) => x.fork_parent_id || x.local?.fork_parent_id || x.remote?.fork_parent_id || "",
+      (x) => x.local?.last_modified_time || x.remote?.last_modified_time || "",
+      titleMap
+    );
+    body.innerHTML = `<div class="lan-ws-group">${treeRows.map((row) => buildLanPairRowHtml(row.item, row)).join("")}</div>`;
   } else {
-    tbody.innerHTML = list
-      .map((item) => {
-        const checked = state.lanSelected.has(item.conversation_id) ? "checked" : "";
-        const lInfo = item.local
-          ? `${item.local.step_count} 步 · ${fmtTime(item.local.last_modified_time)}`
-          : `<span class="muted">-</span>`;
-        const rInfo = item.remote
-          ? `${item.remote.step_count} 步 · ${fmtTime(item.remote.last_modified_time)}`
-          : `<span class="muted">-</span>`;
+    // Workspace-grouped dual-pane view: shared workspaces first, paired conversations aligned on same row
+    const localProjKeys = new Set(
+      (state.lanLocalProjects || []).map((p) => String(p.path_key || p.local_path || "").toLowerCase()).filter(Boolean)
+    );
+    const remoteProjKeys = new Set(
+      (state.lanPeer?.projects || []).map((p) => String(p.path_key || p.local_path || "").toLowerCase()).filter(Boolean)
+    );
+
+    const groupMap = new Map();
+    for (const item of list) {
+      const pkey = String(item.path_key || item.local_path || item.project_name || "__unbound__").toLowerCase();
+      if (!groupMap.has(pkey)) {
+        groupMap.set(pkey, {
+          key: pkey,
+          project_name: item.project_name || "未绑定工作区",
+          local_path: item.local_path || "",
+          items: [],
+          localIds: [],
+          remoteIds: [],
+        });
+      }
+      const g = groupMap.get(pkey);
+      g.items.push(item);
+      if (item.local) g.localIds.push(item.conversation_id);
+      if (item.remote) g.remoteIds.push(item.conversation_id);
+    }
+
+    const groups = [...groupMap.values()].map((g) => {
+      const hasLocal = g.localIds.length > 0 || localProjKeys.has(g.key);
+      const hasRemote = g.remoteIds.length > 0 || remoteProjKeys.has(g.key);
+      const tier = hasLocal && hasRemote ? 0 : hasLocal ? 1 : 2;
+      return { ...g, hasLocal, hasRemote, tier };
+    });
+
+    groups.sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      return a.project_name.localeCompare(b.project_name);
+    });
+
+    body.innerHTML = groups
+      .map((g) => {
+        const collapsed = state.lanCollapsedGroups.has(g.key);
+        const tierBadge =
+          g.tier === 0
+            ? `<span class="lan-ws-badge-shared">双端共有</span>`
+            : g.tier === 1
+            ? `<span class="lan-ws-badge-local">仅本端</span>`
+            : `<span class="lan-ws-badge-remote">仅对端</span>`;
+        const localGrpCb = g.localIds.length
+          ? `<input type="checkbox" class="lan-grp-push-cb" data-ids="${esc(g.localIds.join(","))}" title="全选此工作区本端对话" />`
+          : "";
+        const remoteGrpCb = g.remoteIds.length
+          ? `<input type="checkbox" class="lan-grp-pull-cb" data-ids="${esc(g.remoteIds.join(","))}" title="全选此工作区对端对话" />`
+          : "";
+        const orderedItems = sortLanPairedFirst(g.items);
+        const rowsHtml = collapsed ? "" : orderedItems.map((it) => buildLanPairRowHtml(it, null)).join("");
+
         return `
-          <tr>
-            <td class="col-check"><input type="checkbox" class="lan-cb" data-id="${esc(item.conversation_id)}" ${checked} /></td>
-            <td><span class="diff-badge diff-${esc(item.status)}">${esc(DIFF_LABELS[item.status] || item.status)}</span></td>
-            <td>
-              <div class="conv-title">${esc(item.title)}</div>
-              <div class="conv-id">${esc(item.conversation_id)}</div>
-            </td>
-            <td>
-              <span class="ws-badge">${esc(item.project_name)}</span>
-              <div class="ws-path">${esc(item.local_path)}</div>
-            </td>
-            <td>${lInfo}</td>
-            <td>${rInfo}</td>
-          </tr>
+          <div class="lan-ws-group">
+            <div class="lan-ws-header ${collapsed ? "collapsed" : ""}">
+              <div class="lan-ws-side">
+                ${localGrpCb}
+                <button type="button" class="ws-group-toggle lan-ws-toggle" data-gkey="${esc(g.key)}">${collapsed ? "▸" : "▾"}</button>
+                <span class="lan-ws-name lan-ws-toggle" data-gkey="${esc(g.key)}">${esc(g.project_name)}</span>
+                <span class="lan-ws-path" title="${esc(g.local_path)}">${esc(g.local_path)}</span>
+                <span class="muted">${g.localIds.length}</span>
+              </div>
+              <div class="lan-ws-mid">${tierBadge}</div>
+              <div class="lan-ws-side">
+                ${remoteGrpCb}
+                <span class="lan-ws-name lan-ws-toggle" data-gkey="${esc(g.key)}">${esc(g.project_name)}</span>
+                <span class="lan-ws-path" title="${esc(g.local_path)}">${esc(g.local_path)}</span>
+                <span class="muted">${g.remoteIds.length}</span>
+              </div>
+            </div>
+            ${rowsHtml}
+          </div>
         `;
       })
       .join("");
+
+    body.querySelectorAll(".lan-ws-toggle").forEach((el) => {
+      el.addEventListener("click", () => {
+        const k = el.dataset.gkey;
+        if (state.lanCollapsedGroups.has(k)) state.lanCollapsedGroups.delete(k);
+        else state.lanCollapsedGroups.add(k);
+        renderLanDualView();
+      });
+    });
+
+    body.querySelectorAll(".lan-grp-push-cb").forEach((gcb) => {
+      gcb.addEventListener("change", (e) => {
+        const ids = (e.target.dataset.ids || "").split(",").filter(Boolean);
+        ids.forEach((id) => {
+          if (e.target.checked) state.lanPushSelected.add(id);
+          else state.lanPushSelected.delete(id);
+        });
+        renderLanDualView();
+      });
+    });
+
+    body.querySelectorAll(".lan-grp-pull-cb").forEach((gcb) => {
+      gcb.addEventListener("change", (e) => {
+        const ids = (e.target.dataset.ids || "").split(",").filter(Boolean);
+        ids.forEach((id) => {
+          if (e.target.checked) state.lanPullSelected.add(id);
+          else state.lanPullSelected.delete(id);
+        });
+        renderLanDualView();
+      });
+    });
   }
 
-  tbody.querySelectorAll(".lan-cb").forEach((cb) => {
+  body.querySelectorAll(".lan-push-cb").forEach((cb) => {
     cb.addEventListener("change", (e) => {
       const id = e.target.dataset.id;
-      if (e.target.checked) state.lanSelected.add(id);
-      else state.lanSelected.delete(id);
+      if (e.target.checked) state.lanPushSelected.add(id);
+      else state.lanPushSelected.delete(id);
+      e.target.closest(".lan-conv-card")?.classList.toggle("selected-push", e.target.checked);
+      syncLanHeaderCheckboxes(list);
       updateLanButtons();
     });
   });
+
+  body.querySelectorAll(".lan-pull-cb").forEach((cb) => {
+    cb.addEventListener("change", (e) => {
+      const id = e.target.dataset.id;
+      if (e.target.checked) state.lanPullSelected.add(id);
+      else state.lanPullSelected.delete(id);
+      e.target.closest(".lan-conv-card")?.classList.toggle("selected", e.target.checked);
+      syncLanHeaderCheckboxes(list);
+      updateLanButtons();
+    });
+  });
+
+  syncLanHeaderCheckboxes(list);
   updateLanButtons();
 }
 
+function syncLanHeaderCheckboxes(filteredList) {
+  const localIds = filteredList.filter((x) => Boolean(x.local)).map((x) => x.conversation_id);
+  const remoteIds = filteredList.filter((x) => Boolean(x.remote)).map((x) => x.conversation_id);
+
+  const lcb = document.getElementById("lanLocalCheckAll");
+  if (lcb) {
+    const sel = localIds.filter((id) => state.lanPushSelected.has(id)).length;
+    lcb.checked = localIds.length > 0 && sel === localIds.length;
+    lcb.indeterminate = sel > 0 && sel < localIds.length;
+  }
+
+  const rcb = document.getElementById("lanRemoteCheckAll");
+  if (rcb) {
+    const sel = remoteIds.filter((id) => state.lanPullSelected.has(id)).length;
+    rcb.checked = remoteIds.length > 0 && sel === remoteIds.length;
+    rcb.indeterminate = sel > 0 && sel < remoteIds.length;
+  }
+
+  document.querySelectorAll(".lan-grp-push-cb").forEach((gcb) => {
+    const ids = (gcb.dataset.ids || "").split(",").filter(Boolean);
+    const sel = ids.filter((id) => state.lanPushSelected.has(id)).length;
+    gcb.checked = ids.length > 0 && sel === ids.length;
+    gcb.indeterminate = sel > 0 && sel < ids.length;
+  });
+
+  document.querySelectorAll(".lan-grp-pull-cb").forEach((gcb) => {
+    const ids = (gcb.dataset.ids || "").split(",").filter(Boolean);
+    const sel = ids.filter((id) => state.lanPullSelected.has(id)).length;
+    gcb.checked = ids.length > 0 && sel === ids.length;
+    gcb.indeterminate = sel > 0 && sel < ids.length;
+  });
+}
+
 function updateLanButtons() {
-  const selectedIds = [...state.lanSelected];
   const byId = Object.fromEntries(state.lanDiff.map((x) => [x.conversation_id, x]));
-  const canPullIds = selectedIds.filter((id) => Boolean(byId[id]?.remote));
-  const canPushIds = selectedIds.filter((id) => Boolean(byId[id]?.local));
+  const canPullIds = [...state.lanPullSelected].filter((id) => Boolean(byId[id]?.remote));
+  const canPushIds = [...state.lanPushSelected].filter((id) => Boolean(byId[id]?.local));
   const localBlocked = Boolean(state.status?.antigravity_running);
   const remoteBlocked = Boolean(state.lanPeer?.antigravity_running);
 
@@ -1020,17 +1599,26 @@ function updateLanButtons() {
   const btnPush = document.getElementById("btnLanPush");
   btnPull.disabled = !state.lanPeer || localBlocked || remoteBlocked || canPullIds.length === 0;
   btnPush.disabled = !state.lanPeer || localBlocked || remoteBlocked || canPushIds.length === 0;
-  btnPull.textContent = `拉取选中到本地 (${canPullIds.length})`;
-  btnPush.textContent = `推送选中到对端 (${canPushIds.length})`;
+  btnPull.textContent = `← 拉取选中到本地 (${canPullIds.length})`;
+  btnPush.textContent = `推送选中到对端 → (${canPushIds.length})`;
 }
 
 async function doLanTransfer(direction) {
   if (!state.lanPeer) return;
   const byId = Object.fromEntries(state.lanDiff.map((x) => [x.conversation_id, x]));
-  const ids = [...state.lanSelected].filter((id) =>
-    direction === "pull" ? Boolean(byId[id]?.remote) : Boolean(byId[id]?.local)
-  );
+  const ids =
+    direction === "pull"
+      ? [...state.lanPullSelected].filter((id) => Boolean(byId[id]?.remote))
+      : [...state.lanPushSelected].filter((id) => Boolean(byId[id]?.local));
   if (!ids.length) return;
+
+  const vc = state.lanVersionCheck;
+  if (vc && vc.antigravity_match === false) {
+    const okVer = confirm(
+      `⚠ 两端 Antigravity 客户端版本不一致（本端 v${vc.local_antigravity_version} vs 对端 v${vc.remote_antigravity_version}）。\n\n这仅作兼容性提醒，操作前会自动备份快照。确认继续${direction === "pull" ? "拉取" : "推送"}吗？`
+    );
+    if (!okVer) return;
+  }
 
   const hasConflict = ids.some((id) => byId[id]?.status === "conflict");
   if (hasConflict) {
@@ -1041,6 +1629,7 @@ async function doLanTransfer(direction) {
   }
 
   const autoCreate = document.getElementById("lanAutoCreateProj").checked;
+  const includeSideQuestions = document.getElementById("lanIncludeSideQuestions").checked;
   const endpoint = direction === "pull" ? "/api/lan/pull" : "/api/lan/push";
   try {
     const res = await apiJson(endpoint, {
@@ -1050,10 +1639,12 @@ async function doLanTransfer(direction) {
         port: state.lanPeer.port,
         conversation_ids: ids,
         auto_create_projects: autoCreate,
+        include_side_questions: includeSideQuestions,
       }),
     });
+    const sqNote = res.side_question_count ? `（含 ${res.side_question_count} 条侧边提问）` : "";
     toast(
-      `${direction === "pull" ? "拉取" : "推送"}成功：共处理 ${res.count} 条对话（快照 ${res.snapshot_id}）`
+      `${direction === "pull" ? "拉取" : "推送"}成功：共处理 ${res.count} 条对话${sqNote}（快照 ${res.snapshot_id}）`
     );
     await refreshStatus();
     await connectLanPeer();
@@ -1066,7 +1657,7 @@ async function doLanTransfer(direction) {
 function renderExportTable() {
   const q = document.getElementById("expSearch").value.trim().toLowerCase();
   const convs = (state.status?.conversations || [])
-    .filter((c) => !c.parent_conversation_id)
+    .filter(isMainConversation)
     .filter((c) => !q || c.title.toLowerCase().includes(q) || c.project_name.toLowerCase().includes(q));
 
   const tbody = document.getElementById("expTableBody");
@@ -1173,13 +1764,39 @@ function openRollbackModal(preview) {
   const modOthers = preview.modified_other_since_snapshot || [];
   const modTargets = preview.modified_targets_since_snapshot || [];
 
+  const snapVerLabel = preview.snapshot_antigravity_version
+    ? `Antigravity v${esc(preview.snapshot_antigravity_version)}`
+    : "未记录";
+  const curVerLabel = preview.current_antigravity_version
+    ? `Antigravity v${esc(preview.current_antigravity_version)}`
+    : "未知";
+
   let html = `
     <div class="impact-box">
-      <div><strong>快照 ID：</strong><code>${esc(preview.snapshot_id)}</code></div>
+      <div><strong>快照 ID：</strong><code>${esc(preview.snapshot_id)}</code>${preview.is_rollback_guard ? `<span class="tag-guard">回滚保护快照</span>` : ""}</div>
       <div><strong>操作说明：</strong>${esc(preview.details || preview.action)}</div>
       <div><strong>创建时间：</strong>${fmtTime(preview.created_at)} · 当时共 ${preview.snapshot_total_count} 条对话（当前 ${preview.current_total_count} 条）</div>
+      <div><strong>版本信息：</strong>快照 ${snapVerLabel} / 当前本机 ${curVerLabel}</div>
     </div>
   `;
+
+  if (preview.version_mismatch) {
+    html += `
+      <div class="impact-box warn">
+        <strong>⚠ 客户端版本不一致：</strong>
+        <div>该快照创建于 <strong>Antigravity v${esc(preview.snapshot_antigravity_version)}</strong>，而当前本机为 <strong>Antigravity v${esc(preview.current_antigravity_version)}</strong>。跨版本回滚可能存在 Schema 差异，此提示仅作警告，您仍可确认继续。</div>
+      </div>
+    `;
+  }
+
+  if (preview.is_rollback_guard) {
+    html += `
+      <div class="impact-box info">
+        <strong>🔄 撤销上一次回滚（防嵌套保护）：</strong>
+        <div>您正在恢复一份回滚保护快照，本次操作将直接还原到回滚前的状态，<strong>不会再生成新的嵌套 <code>pre_rollback</code> 快照</strong>。</div>
+      </div>
+    `;
+  }
 
   if (modTargets.length > 0) {
     const items = modTargets
@@ -1225,39 +1842,57 @@ function openRollbackModal(preview) {
         <div class="muted">将整个 conversation_summaries.db 与 agyhub_summaries_proto.pb 整文件覆盖回快照时刻。</div>
       </div>
     </label>
-    <div class="muted" style="font-size:12px;">💡 执行回滚前，AGY-Sync 会自动先创建一份 <code>pre_rollback</code> 保护快照，确保本次回滚本身也可撤销。</div>
+    ${
+      preview.is_rollback_guard
+        ? ""
+        : `<div class="muted" style="font-size:12px;">💡 执行回滚前，AGY-Sync 会自动先创建一份 <code>pre_rollback</code> 保护快照（并自动替换更早的保护快照，避免无限嵌套）。</div>`
+    }
   `;
 
   body.innerHTML = html;
   document.getElementById("rollbackModal").classList.remove("hidden");
 }
 
-function renderSnapshots(snapshots) {
+function renderSnapshots(snapshots, totalSize = null) {
   const tbody = document.getElementById("snapTableBody");
+  if (totalSize !== null) {
+    const totalEl = document.getElementById("snapTotalSize");
+    if (totalEl) totalEl.textContent = fmtSize(totalSize);
+  }
   if (!snapshots || !snapshots.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">暂无备份快照（执行迁移或导入时将自动生成）</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">暂无备份快照（执行迁移或导入时将自动生成）</td></tr>`;
     return;
   }
   const blocked = Boolean(state.status?.antigravity_running);
   tbody.innerHTML = snapshots
-    .map(
-      (s) => `
+    .map((s) => {
+      const verBadge = s.antigravity_version
+        ? `<span class="tag-version">AGY v${esc(s.antigravity_version)}</span>`
+        : `<span class="muted">-</span>`;
+      const guardTag = s.is_rollback_guard ? `<span class="tag-guard">回滚保护</span>` : "";
+      return `
       <tr>
         <td><code>${esc(s.snapshot_id)}</code></td>
         <td>
-          <div>${esc(s.action)}</div>
+          <div>${esc(s.action)}${guardTag}</div>
           ${s.details ? `<div class="ws-path">${esc(s.details)}</div>` : ""}
         </td>
-        <td>${(s.conversation_ids || []).length} 条</td>
+        <td>${verBadge}</td>
+        <td>${(s.conversation_ids || []).length} 条 · ${fmtSize(s.size_bytes || 0)}</td>
         <td class="col-time">${fmtTime(s.created_at)}</td>
         <td>
-          <button class="btn btn-danger btn-rollback" data-id="${esc(s.snapshot_id)}" ${blocked ? "disabled" : ""}>
-            回滚预览
-          </button>
+          <div class="snap-actions">
+            <button class="btn btn-danger btn-xs btn-rollback" data-id="${esc(s.snapshot_id)}" ${blocked ? "disabled" : ""}>
+              回滚预览
+            </button>
+            <button class="btn btn-secondary btn-xs btn-delete-snap" data-id="${esc(s.snapshot_id)}" title="永久删除此快照">
+              删除
+            </button>
+          </div>
         </td>
       </tr>
-    `
-    )
+    `;
+    })
     .join("");
 
   tbody.querySelectorAll(".btn-rollback").forEach((btn) => {
@@ -1269,6 +1904,23 @@ function renderSnapshots(snapshots) {
           body: JSON.stringify({ snapshot_id: snapId }),
         });
         openRollbackModal(preview);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  });
+
+  tbody.querySelectorAll(".btn-delete-snap").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      const snapId = e.target.dataset.id;
+      if (!confirm(`确定永久删除快照 ${snapId} 吗？删除后将无法通过该快照回滚。`)) return;
+      try {
+        const res = await apiJson("/api/snapshots/delete", {
+          method: "POST",
+          body: JSON.stringify({ snapshot_id: snapId }),
+        });
+        toast(`已删除快照 ${snapId}（释放 ${fmtSize(res.freed_bytes || 0)}）`);
+        await refreshStatus();
       } catch (err) {
         toast(err.message, "err");
       }
@@ -1456,32 +2108,74 @@ function initEvents() {
   });
 
   document.getElementById("btnLanConnect").addEventListener("click", connectLanPeer);
-  document.getElementById("lanSearch").addEventListener("input", renderLanTable);
+  document.getElementById("lanSearch").addEventListener("input", renderLanDualView);
+
+  document.querySelectorAll("#lanViewMode .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#lanViewMode .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.lanViewMode = btn.dataset.mode;
+      renderLanDualView();
+    });
+  });
 
   document.querySelectorAll("#lanFilterPills .pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       document.querySelectorAll("#lanFilterPills .pill").forEach((p) => p.classList.remove("active"));
       pill.classList.add("active");
       state.lanFilter = pill.dataset.filter;
-      renderLanTable();
+      renderLanDualView();
     });
   });
 
-  document.getElementById("lanCheckAll").addEventListener("change", (e) => {
-    getFilteredLanDiff().forEach((item) => {
-      if (e.target.checked) state.lanSelected.add(item.conversation_id);
-      else state.lanSelected.delete(item.conversation_id);
-    });
-    renderLanTable();
+  document.getElementById("lanLocalCheckAll").addEventListener("change", (e) => {
+    getFilteredLanDiff()
+      .filter((item) => Boolean(item.local))
+      .forEach((item) => {
+        if (e.target.checked) state.lanPushSelected.add(item.conversation_id);
+        else state.lanPushSelected.delete(item.conversation_id);
+      });
+    renderLanDualView();
+  });
+
+  document.getElementById("lanRemoteCheckAll").addEventListener("change", (e) => {
+    getFilteredLanDiff()
+      .filter((item) => Boolean(item.remote))
+      .forEach((item) => {
+        if (e.target.checked) state.lanPullSelected.add(item.conversation_id);
+        else state.lanPullSelected.delete(item.conversation_id);
+      });
+    renderLanDualView();
   });
 
   document.getElementById("btnLanPull").addEventListener("click", () => doLanTransfer("pull"));
   document.getElementById("btnLanPush").addEventListener("click", () => doLanTransfer("push"));
 
+  // Snapshot settings save & prune
+  document.getElementById("btnSaveSnapSettings").addEventListener("click", async () => {
+    const raw = Number(document.getElementById("settingMaxSnapshots").value);
+    if (!Number.isFinite(raw) || raw < 0 || raw > 200) {
+      toast("保留上限需为 0 ~ 200 之间的整数", "err");
+      return;
+    }
+    try {
+      const res = await apiJson("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({ max_snapshots: Math.floor(raw) }),
+      });
+      const prunedCnt = (res.pruned_snapshot_ids || []).length;
+      const limitTxt = res.settings.max_snapshots === 0 ? "不限制" : `最多 ${res.settings.max_snapshots} 个`;
+      toast(`快照策略已保存（${limitTxt}）${prunedCnt ? `，已自动清理 ${prunedCnt} 个旧快照` : ""}`);
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
   // Offline archive tab
   document.getElementById("expSearch").addEventListener("input", renderExportTable);
   document.getElementById("expCheckAll").addEventListener("change", (e) => {
-    const convs = (state.status?.conversations || []).filter((c) => !c.parent_conversation_id);
+    const convs = (state.status?.conversations || []).filter(isMainConversation);
     convs.forEach((c) => {
       if (e.target.checked) state.expSelected.add(c.conversation_id);
       else state.expSelected.delete(c.conversation_id);
@@ -1492,6 +2186,7 @@ function initEvents() {
   document.getElementById("btnArchiveExport").addEventListener("click", async () => {
     const ids = [...state.expSelected];
     if (!ids.length) return;
+    const includeSideQuestions = document.getElementById("expIncludeSideQuestions").checked;
     try {
       const res = await fetch("/api/export/download", {
         method: "POST",
@@ -1499,7 +2194,10 @@ function initEvents() {
           "Content-Type": "application/json",
           ...(LOCAL_CSRF ? { "X-AGY-CSRF": LOCAL_CSRF } : {}),
         },
-        body: JSON.stringify({ conversation_ids: ids }),
+        body: JSON.stringify({
+          conversation_ids: ids,
+          include_side_questions: includeSideQuestions,
+        }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -1540,7 +2238,17 @@ function initEvents() {
       state.impOverrides = {};
 
       const meta = document.getElementById("impMetaInfo");
-      meta.textContent = `来源设备：${data.source_device || "未知"} · 导出时间：${fmtTime(data.exported_at)} · 包含 ${state.impItems.length} 条对话`;
+      const srcVer = data.source_antigravity_version
+        ? ` · 来源 AGY v${data.source_antigravity_version}`
+        : "";
+      const sqCnt = data.side_question_count ? ` · 含 ${data.side_question_count} 条侧边提问` : "";
+      const verWarn =
+        data.source_antigravity_version &&
+        state.status?.antigravity_version &&
+        data.source_antigravity_version !== state.status.antigravity_version
+          ? ` ⚠（与本机 v${state.status.antigravity_version} 不一致）`
+          : "";
+      meta.textContent = `来源设备：${data.source_device || "未知"}${srcVer}${verWarn} · 导出时间：${fmtTime(data.exported_at)} · 包含 ${state.impItems.length} 条对话${sqCnt}`;
       meta.classList.remove("hidden");
       document.getElementById("impCheckAll").checked = true;
       renderImportPreview();
@@ -1596,8 +2304,13 @@ function initEvents() {
         body: JSON.stringify({ snapshot_id: preview.snapshot_id, mode }),
       });
       closeRollbackModal();
+      const backupNote = res.safety_snapshot_id
+        ? `（已自动备份 ${res.safety_snapshot_id}）`
+        : res.skipped_safety_backup
+        ? "（撤销保护快照，未生成嵌套快照）"
+        : "";
       toast(
-        `${mode === "surgical" ? "行级精准回滚" : "整文件回滚"}完成：还原 ${res.restored_count} 项，清理 ${res.removed_count} 项（已自动备份 ${res.safety_snapshot_id}）`
+        `${mode === "surgical" ? "行级精准回滚" : "整文件回滚"}完成：还原 ${res.restored_count} 项，清理 ${res.removed_count} 项${backupNote}`
       );
       await refreshStatus();
     } catch (err) {
@@ -1619,7 +2332,7 @@ setInterval(async () => {
       updateMoveButtons();
       updateLanButtons();
       updateArchiveButtons();
-      renderSnapshots(data.snapshots);
+      renderSnapshots(data.snapshots, data.snapshots_total_size);
     }
   } catch {
     // ignore background polling error

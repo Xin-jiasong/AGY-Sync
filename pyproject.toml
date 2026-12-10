@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-sync"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone Windows tool to move Antigravity conversations across workspaces, browse history, and selectively sync over LAN or offline archives."
 readme = "README.md"
 license = { text = "MIT" }

@@ -29,16 +29,19 @@ from .lan_sync import (
     PinRateLimitError,
     get_local_ipv4_addresses,
 )
-from .paths import AntigravityPaths
+from .paths import AntigravityPaths, detect_antigravity_version
 from .proto_wire import ProtoWireError
 from .safety import (
     SafetyError,
+    delete_snapshot,
     detect_running_antigravity_processes,
     list_snapshots,
     preview_rollback,
+    prune_snapshots,
     restore_snapshot,
     validate_summaries_schema,
 )
+from .settings import load_settings, save_settings
 from .store import (
     StoreError,
     compare_catalogs,
@@ -134,12 +137,16 @@ class AgySyncApp:
         except Exception as exc:
             schema_ok = False
             schema_error = str(exc)
+        ver_info = detect_antigravity_version()
         return {
             "antigravity_running": antigravity_running,
             "running_processes": [{"name": p.name, "pid": p.pid} for p in running],
             "process_check_error": process_check_error,
             "schema_ok": schema_ok,
             "schema_error": schema_error,
+            "antigravity_version": ver_info.get("version") or "",
+            "antigravity_version_source": ver_info.get("source") or "",
+            "agy_sync_version": __version__,
         }
 
     def allocate_uploaded_bundle_path(self) -> tuple[str, Path]:
@@ -355,6 +362,8 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                         {
                             "app": "agy-sync",
                             "version": __version__,
+                            "agy_sync_version": __version__,
+                            "antigravity_version": st["antigravity_version"],
                             "device_id": app.device_id,
                             "device_name": app.device_name,
                             "http_port": app.http_port,
@@ -372,6 +381,8 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                         {
                             "device_id": app.device_id,
                             "device_name": app.device_name,
+                            "agy_sync_version": __version__,
+                            "antigravity_version": st["antigravity_version"],
                             "antigravity_running": st["antigravity_running"],
                             "schema_ok": st["schema_ok"],
                             "projects": [p.to_dict() for p in list_projects(app.paths)],
@@ -386,6 +397,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/status":
                     st = app.get_antigravity_status()
+                    snaps = list_snapshots(app.paths)
                     self._send_json(
                         {
                             "version": __version__,
@@ -396,17 +408,26 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                             "pin": app.pin_auth.pin,
                             "gemini_root": str(app.paths.gemini_root),
                             "backup_root": str(app.paths.backup_root),
+                            "settings": load_settings(app.paths),
                             **st,
                             "projects": [p.to_dict() for p in list_projects(app.paths)],
                             "conversations": list_conversations(app.paths, include_hashes=True),
                             "peers": app.discovery.list_peers() if app.discovery else [],
-                            "snapshots": list_snapshots(app.paths),
+                            "snapshots": snaps,
+                            "snapshots_total_size": sum(int(s.get("size_bytes") or 0) for s in snaps),
                         }
                     )
                     return
 
                 if path == "/api/snapshots":
-                    self._send_json({"snapshots": list_snapshots(app.paths)})
+                    snaps = list_snapshots(app.paths)
+                    self._send_json(
+                        {
+                            "snapshots": snaps,
+                            "snapshots_total_size": sum(int(s.get("size_bytes") or 0) for s in snaps),
+                            "settings": load_settings(app.paths),
+                        }
+                    )
                     return
 
                 if path == "/api/conversations/detail":
@@ -500,6 +521,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     body = self._read_json()
                     conv_ids = body.get("conversation_ids") or []
                     include_children = bool(body.get("include_children", True))
+                    include_side_questions = bool(body.get("include_side_questions", True))
                     with tempfile.TemporaryDirectory(prefix="agysync_lan_exp_") as td:
                         out_zip = Path(td) / "bundle.agysync.zip"
                         with app._write_lock:
@@ -508,6 +530,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                                 conv_ids,
                                 out_zip,
                                 include_children=include_children,
+                                include_side_questions=include_side_questions,
                                 device_name=app.device_name,
                                 skip_process_check=app.skip_process_check,
                             )
@@ -588,6 +611,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     body = self._read_json()
                     conv_ids = body.get("conversation_ids") or []
                     include_children = bool(body.get("include_children", True))
+                    include_side_questions = bool(body.get("include_side_questions", True))
                     with tempfile.TemporaryDirectory(prefix="agysync_dl_") as td:
                         out_zip = Path(td) / "export.agysync.zip"
                         with app._write_lock:
@@ -596,6 +620,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                                 conv_ids,
                                 out_zip,
                                 include_children=include_children,
+                                include_side_questions=include_side_questions,
                                 device_name=app.device_name,
                                 skip_process_check=app.skip_process_check,
                             )
@@ -629,6 +654,32 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                             auto_create_projects=bool(body.get("auto_create_projects", True)),
                             skip_process_check=app.skip_process_check,
                         )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/settings":
+                    body = self._read_json()
+                    with app._write_lock:
+                        new_settings = save_settings(app.paths, body)
+                        pruned: list[str] = []
+                        if int(new_settings.get("max_snapshots", 0)) > 0:
+                            pruned = prune_snapshots(app.paths, int(new_settings["max_snapshots"]))
+                    snaps = list_snapshots(app.paths)
+                    self._send_json(
+                        {
+                            "settings": new_settings,
+                            "pruned_snapshot_ids": pruned,
+                            "snapshots": snaps,
+                            "snapshots_total_size": sum(int(s.get("size_bytes") or 0) for s in snaps),
+                        }
+                    )
+                    return
+
+                if path == "/api/snapshots/delete":
+                    body = self._read_json()
+                    snap_id = str(body.get("snapshot_id") or "")
+                    with app._write_lock:
+                        res = delete_snapshot(app.paths, snap_id)
                     self._send_json(res)
                     return
 
@@ -686,8 +737,14 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
 
                     local_convs = list_conversations(app.paths, include_hashes=True)
                     diff = compare_catalogs(local_convs, remote_cat.get("conversations", []))
+                    local_st = app.get_antigravity_status()
+                    local_agy_ver = str(local_st.get("antigravity_version") or "")
+                    remote_agy_ver = str(remote_cat.get("antigravity_version") or "")
+                    remote_sync_ver = str(remote_cat.get("agy_sync_version") or "")
                     self._send_json(
                         {
+                            "local_device_name": app.device_name,
+                            "local_projects": [p.to_dict() for p in list_projects(app.paths)],
                             "peer": {
                                 "host": host,
                                 "port": port,
@@ -695,7 +752,23 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                                 "device_name": remote_cat.get("device_name", host),
                                 "antigravity_running": remote_cat.get("antigravity_running", False),
                                 "schema_ok": remote_cat.get("schema_ok", True),
+                                "antigravity_version": remote_agy_ver,
+                                "agy_sync_version": remote_sync_ver,
                                 "projects": remote_cat.get("projects", []),
+                            },
+                            "version_check": {
+                                "local_antigravity_version": local_agy_ver,
+                                "remote_antigravity_version": remote_agy_ver,
+                                "antigravity_match": (
+                                    not local_agy_ver
+                                    or not remote_agy_ver
+                                    or local_agy_ver == remote_agy_ver
+                                ),
+                                "local_agy_sync_version": __version__,
+                                "remote_agy_sync_version": remote_sync_ver,
+                                "agy_sync_match": (
+                                    not remote_sync_ver or remote_sync_ver == __version__
+                                ),
                             },
                             "diff": diff,
                         }
@@ -709,6 +782,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     conv_ids = body.get("conversation_ids") or []
                     project_overrides = body.get("project_overrides") or {}
                     auto_create = bool(body.get("auto_create_projects", True))
+                    include_side_questions = bool(body.get("include_side_questions", True))
                     token = app._peer_tokens.get(f"{host}:{port}")
                     if not token:
                         raise LanSyncError("尚未与该设备配对，请先点击连接并输入 6 位 PIN 码。")
@@ -716,7 +790,13 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     client = LanClient(host, port)
                     with tempfile.TemporaryDirectory(prefix="agysync_pull_") as td:
                         tmp_zip = Path(td) / "pulled.agysync.zip"
-                        client.pull_bundle(token, conv_ids, tmp_zip, include_children=True)
+                        client.pull_bundle(
+                            token,
+                            conv_ids,
+                            tmp_zip,
+                            include_children=True,
+                            include_side_questions=include_side_questions,
+                        )
                         with app._write_lock:
                             res = import_bundle(
                                 app.paths,
@@ -736,6 +816,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     conv_ids = body.get("conversation_ids") or []
                     project_overrides = body.get("project_overrides") or {}
                     auto_create = bool(body.get("auto_create_projects", True))
+                    include_side_questions = bool(body.get("include_side_questions", True))
                     token = app._peer_tokens.get(f"{host}:{port}")
                     if not token:
                         raise LanSyncError("尚未与该设备配对，请先点击连接并输入 6 位 PIN 码。")
@@ -749,6 +830,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                                 conv_ids,
                                 tmp_zip,
                                 include_children=True,
+                                include_side_questions=include_side_questions,
                                 device_name=app.device_name,
                                 skip_process_check=app.skip_process_check,
                             )

@@ -16,12 +16,14 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
-from .paths import AntigravityPaths
+from . import __version__
+from .paths import AntigravityPaths, detect_antigravity_version
 from .proto_wire import (
     extract_agyhub_entries,
     remove_agyhub_summaries,
     upsert_agyhub_summaries,
 )
+from .settings import load_settings
 
 
 BLOCKING_PROCESS_NAMES = {"antigravity.exe", "language_server.exe"}
@@ -231,6 +233,100 @@ def _resolve_snapshot_dir(paths: AntigravityPaths, snapshot_id: str) -> Path:
     return snap_dir
 
 
+def _dir_size_bytes(root: Path) -> int:
+    total = 0
+    try:
+        for p in root.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _is_rollback_guard_meta(meta: dict[str, Any]) -> bool:
+    return bool(
+        meta.get("is_rollback_guard")
+        or str(meta.get("action", "")).startswith("pre_rollback_")
+    )
+
+
+def prune_snapshots(
+    paths: AntigravityPaths,
+    max_snapshots: int,
+    *,
+    keep_ids: Iterable[str] = (),
+) -> list[str]:
+    """Delete oldest snapshots so at most `max_snapshots` remain (0 = unlimited)."""
+    if max_snapshots <= 0 or not paths.backup_root.exists():
+        return []
+
+    keep_set = {str(k) for k in keep_ids if k}
+    valid_dirs: list[Path] = []
+    for child in sorted(paths.backup_root.iterdir(), reverse=True):
+        if child.is_dir() and (child / "meta.json").exists():
+            valid_dirs.append(child)
+
+    if len(valid_dirs) <= max_snapshots:
+        return []
+
+    # Keep the newest `max_snapshots` entries (plus any explicitly protected IDs)
+    # Remove from the oldest end until remaining <= max_snapshots
+    pruned: list[str] = []
+    remaining = len(valid_dirs)
+    for child in reversed(valid_dirs):
+        if remaining <= max_snapshots:
+            break
+        if child.name in keep_set:
+            continue
+        snap_dir = _resolve_snapshot_dir(paths, child.name)
+        shutil.rmtree(snap_dir, ignore_errors=False)
+        pruned.append(child.name)
+        remaining -= 1
+    return pruned
+
+
+def delete_snapshot(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any]:
+    """Manually delete a single snapshot directory after strict path validation."""
+    snap_dir = _resolve_snapshot_dir(paths, snapshot_id)
+    if not snap_dir.exists() or not (snap_dir / "meta.json").exists():
+        raise SafetyError(f"快照不存在: {snapshot_id}")
+    freed = _dir_size_bytes(snap_dir)
+    shutil.rmtree(snap_dir)
+    return {
+        "snapshot_id": snapshot_id,
+        "freed_bytes": freed,
+    }
+
+
+def _cleanup_old_rollback_guards(
+    paths: AntigravityPaths, *, keep_ids: Iterable[str] = ()
+) -> list[str]:
+    """Remove older rollback-guard snapshots so pre_rollback snapshots never accumulate."""
+    if not paths.backup_root.exists():
+        return []
+    keep_set = {str(k) for k in keep_ids if k}
+    removed: list[str] = []
+    for child in sorted(paths.backup_root.iterdir(), reverse=True):
+        if not child.is_dir() or child.name in keep_set:
+            continue
+        meta_file = child / "meta.json"
+        if not meta_file.exists():
+            continue
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if _is_rollback_guard_meta(meta):
+            snap_dir = _resolve_snapshot_dir(paths, child.name)
+            shutil.rmtree(snap_dir, ignore_errors=True)
+            removed.append(child.name)
+    return removed
+
+
 def create_snapshot(
     paths: AntigravityPaths,
     action: str,
@@ -239,6 +335,8 @@ def create_snapshot(
     include_brain: bool = False,
     details: str = "",
     recommended_mode: str = "",
+    is_rollback_guard: bool = False,
+    auto_prune: bool = True,
 ) -> dict:
     """Create a restorable pre-write snapshot of all files that may be touched."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
@@ -304,12 +402,18 @@ def create_snapshot(
     except Exception:
         pass
 
+    ver_info = detect_antigravity_version()
+    guard_flag = bool(is_rollback_guard or str(action).startswith("pre_rollback_"))
     meta = {
         "snapshot_id": snap_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "action": action,
         "details": details,
         "recommended_mode": recommended_mode,
+        "is_rollback_guard": guard_flag,
+        "antigravity_version": ver_info.get("version") or "",
+        "antigravity_version_source": ver_info.get("source") or "",
+        "agy_sync_version": __version__,
         "conversation_ids": conv_list,
         "total_conversations_at_snapshot": len(index_snapshot),
         "index_snapshot": index_snapshot,
@@ -318,6 +422,15 @@ def create_snapshot(
     (snap_dir / "meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    pruned_ids: list[str] = []
+    if auto_prune:
+        try:
+            max_snaps = int(load_settings(paths).get("max_snapshots", 20))
+            if max_snaps > 0:
+                pruned_ids = prune_snapshots(paths, max_snaps, keep_ids=(snap_id,))
+        except Exception:
+            pruned_ids = []
+    meta["pruned_snapshot_ids"] = pruned_ids
     return meta
 
 
@@ -340,6 +453,10 @@ def list_snapshots(paths: AntigravityPaths) -> list[dict]:
                         "conversation_ids": meta.get("conversation_ids", []),
                         "total_conversations_at_snapshot": meta.get("total_conversations_at_snapshot"),
                         "file_count": len(meta.get("entries", [])),
+                        "is_rollback_guard": _is_rollback_guard_meta(meta),
+                        "antigravity_version": str(meta.get("antigravity_version") or ""),
+                        "agy_sync_version": str(meta.get("agy_sync_version") or ""),
+                        "size_bytes": _dir_size_bytes(child),
                     }
                 )
             except Exception:
@@ -439,11 +556,22 @@ def preview_rollback(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any
     else:
         recommended_mode = "surgical" if can_surgical else "full"
 
+    ver_info = detect_antigravity_version()
+    snap_agy_ver = str(meta.get("antigravity_version") or "")
+    cur_agy_ver = str(ver_info.get("version") or "")
+    version_mismatch = bool(snap_agy_ver and cur_agy_ver and snap_agy_ver != cur_agy_ver)
+
     return {
         "snapshot_id": snapshot_id,
         "action": meta.get("action", ""),
         "details": meta.get("details", ""),
         "created_at": meta.get("created_at", ""),
+        "is_rollback_guard": _is_rollback_guard_meta(meta),
+        "snapshot_antigravity_version": snap_agy_ver,
+        "current_antigravity_version": cur_agy_ver,
+        "snapshot_agy_sync_version": str(meta.get("agy_sync_version") or ""),
+        "current_agy_sync_version": __version__,
+        "version_mismatch": version_mismatch,
         "target_conversation_ids": sorted(target_ids),
         "snapshot_total_count": len(snap_index),
         "current_total_count": len(cur_index),
@@ -632,9 +760,14 @@ def restore_snapshot(
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     target_ids = meta.get("conversation_ids") or []
+    is_guard = _is_rollback_guard_meta(meta)
+
+    # Anti-nested rollback: restoring a rollback-guard snapshot undoes a previous rollback
+    # directly without spawning another nested pre_rollback snapshot.
+    effective_safety_backup = bool(create_safety_backup and not is_guard)
 
     safety_snap_id = ""
-    if create_safety_backup:
+    if effective_safety_backup:
         # Include any extra non-global files tracked by the snapshot being restored (e.g. auto-created project JSONs)
         global_names = {
             "conversation_summaries.db",
@@ -655,8 +788,18 @@ def restore_snapshot(
             include_brain=True,
             details=f"回滚 {snapshot_id} ({mode}) 前自动保护快照",
             recommended_mode="full" if mode == "full" else "surgical",
+            is_rollback_guard=True,
+            auto_prune=False,
         )
         safety_snap_id = safety_snap["snapshot_id"]
+        # Keep at most 1 rollback-guard snapshot (the newly created one)
+        _cleanup_old_rollback_guards(paths, keep_ids=(safety_snap_id, snapshot_id))
+        try:
+            max_snaps = int(load_settings(paths).get("max_snapshots", 20))
+            if max_snaps > 0:
+                prune_snapshots(paths, max_snaps, keep_ids=(safety_snap_id, snapshot_id))
+        except Exception:
+            pass
 
     if mode == "surgical":
         restored, removed = _restore_surgical(paths, snap_dir, meta)
@@ -666,6 +809,7 @@ def restore_snapshot(
             "restored_count": restored,
             "removed_count": removed,
             "safety_snapshot_id": safety_snap_id,
+            "skipped_safety_backup": is_guard,
         }
 
     files_dir = snap_dir / "files"
@@ -701,4 +845,5 @@ def restore_snapshot(
         "restored_count": restored,
         "removed_count": removed,
         "safety_snapshot_id": safety_snap_id,
+        "skipped_safety_backup": is_guard,
     }

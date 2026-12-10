@@ -13,7 +13,7 @@ from pathlib import Path
 from . import __version__
 from .lan_sync import DEFAULT_DISCOVERY_PORT, DEFAULT_HTTP_PORT, get_local_ipv4_addresses
 from .paths import AntigravityPaths, normalize_windows_path_key
-from .safety import list_snapshots, restore_snapshot
+from .safety import list_snapshots, prune_snapshots, restore_snapshot
 from .server import AgySyncApp, create_http_server
 from .store import (
     export_bundle,
@@ -104,7 +104,12 @@ def _cmd_move(args: argparse.Namespace) -> int:
 
 def _cmd_export(args: argparse.Namespace) -> int:
     paths = AntigravityPaths.default()
-    res = export_bundle(paths, args.conversation_ids, Path(args.output))
+    res = export_bundle(
+        paths,
+        args.conversation_ids,
+        Path(args.output),
+        include_side_questions=not args.no_side_questions,
+    )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
@@ -120,14 +125,21 @@ def _cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_snapshots(_args: argparse.Namespace) -> int:
+def _cmd_snapshots(args: argparse.Namespace) -> int:
     paths = AntigravityPaths.default()
+    if args.prune is not None:
+        pruned = prune_snapshots(paths, args.prune)
+        print(f"已清理 {len(pruned)} 个旧快照。")
     snaps = list_snapshots(paths)
     if not snaps:
         print("暂无备份快照。")
         return 0
     for s in snaps:
-        print(f"  {s['snapshot_id']}  |  {s['action']}  |  convs={len(s['conversation_ids'])}")
+        ver = f"AGY v{s['antigravity_version']}" if s.get("antigravity_version") else "-"
+        guard = " [guard]" if s.get("is_rollback_guard") else ""
+        print(
+            f"  {s['snapshot_id']}  |  {s['action']}{guard}  |  {ver}  |  convs={len(s['conversation_ids'])}"
+        )
     return 0
 
 
@@ -168,6 +180,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp = sub.add_parser("export", help="将指定对话导出为 .agysync.zip")
     p_exp.add_argument("-o", "--output", required=True, help="输出 .agysync.zip 路径")
+    p_exp.add_argument("--no-side-questions", action="store_true", help="不包含 /btw 侧边提问对话")
     p_exp.add_argument("conversation_ids", nargs="+", help="要导出的对话 ID")
     p_exp.set_defaults(func=_cmd_export)
 
@@ -176,7 +189,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--no-auto-project", action="store_true", help="禁止自动注册缺失的本地工作区")
     p_imp.set_defaults(func=_cmd_import)
 
-    p_snaps = sub.add_parser("snapshots", help="列出操作前自动创建的备份快照")
+    p_snaps = sub.add_parser("snapshots", help="列出或清理操作前自动创建的备份快照")
+    p_snaps.add_argument("--prune", type=int, default=None, help="保留最新 N 个快照并删除其余旧快照")
     p_snaps.set_defaults(func=_cmd_snapshots)
 
     p_rb = sub.add_parser("rollback", help="回滚到指定快照（默认行级精准回滚）")

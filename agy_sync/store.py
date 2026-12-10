@@ -18,8 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
+from . import __version__
 from .paths import (
     AntigravityPaths,
+    detect_antigravity_version,
     folder_basename,
     normalize_windows_path_key,
     uri_to_windows_path,
@@ -27,6 +29,10 @@ from .paths import (
 )
 from .proto_wire import (
     ProtoWireError,
+    decode_fields,
+    extract_raw_summary_fork_parent,
+    extract_subagent_role,
+    extract_trajectory_workspace_info,
     rewrite_raw_summary,
     rewrite_trajectory_metadata,
     upsert_agyhub_summaries,
@@ -42,9 +48,13 @@ from .safety import (
 
 
 BUNDLE_FORMAT_VERSION = 1
+SIDE_QUESTION_TRAJECTORY_TYPE = 22
 _HASH_CACHE: dict[tuple[str, int, int], str] = {}
 _FP_CACHE: dict[tuple[str, int, int], str] = {}
+_SIDE_Q_CACHE: dict[tuple[str, int, int], dict[str, Any] | None] = {}
+_ROLE_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
 _ANNOT_TITLE_RE = re.compile(r'title\s*:\s*"((?:\\.|[^"\\])*)"')
+_USER_REQ_PREVIEW_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 
 
 class StoreError(RuntimeError):
@@ -280,8 +290,171 @@ def register_project(
     return info, proj_file
 
 
+def _read_subagent_role_cached(db_path: Path) -> dict[str, str]:
+    if not db_path.exists():
+        return {"agent_type": "", "role_name": ""}
+    st = db_path.stat()
+    key = (str(db_path), st.st_mtime_ns, st.st_size)
+    cached = _ROLE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    info = {"agent_type": "", "role_name": ""}
+    try:
+        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main'").fetchone()
+            if row and row[0]:
+                info = extract_subagent_role(row[0])
+        finally:
+            con.close()
+    except Exception:
+        pass
+    _ROLE_CACHE[key] = info
+    return info
+
+
+def _extract_side_question_preview(paths: AntigravityPaths, cid: str) -> tuple[str, str, int]:
+    """Read first user prompt preview, latest timestamp, and line count from a side-question transcript."""
+    logs_dir = paths.brain_conv_dir(cid) / ".system_generated" / "logs"
+    tp = logs_dir / "transcript_full.jsonl"
+    if not tp.exists():
+        tp = logs_dir / "transcript.jsonl"
+    if not tp.exists():
+        return "", "", 0
+    preview = ""
+    last_ts = ""
+    turn_cnt = 0
+    try:
+        with tp.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("created_at"):
+                    last_ts = str(obj["created_at"])
+                if obj.get("type") == "USER_INPUT":
+                    turn_cnt += 1
+                    if not preview:
+                        raw = str(obj.get("content") or "")
+                        m = _USER_REQ_PREVIEW_RE.search(raw)
+                        text = m.group(1) if m else raw
+                        text = re.sub(r"\s+", " ", text).strip()
+                        preview = text[:60] + ("…" if len(text) > 60 else "")
+    except OSError:
+        pass
+    return preview, last_ts, turn_cnt
+
+
+def scan_side_questions(
+    paths: AntigravityPaths,
+    known_summary_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Scan conversations/*.db not in conversation_summaries.db for /btw side-questions (trajectory_type=22)."""
+    if not paths.conversations_dir.exists():
+        return []
+    if known_summary_ids is None:
+        known_summary_ids = set()
+        if paths.summaries_db.exists():
+            scon = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
+            try:
+                known_summary_ids = {
+                    r[0] for r in scon.execute("SELECT conversation_id FROM conversation_summaries").fetchall()
+                }
+            finally:
+                scon.close()
+
+    results: list[dict[str, Any]] = []
+    for db_path in sorted(paths.conversations_dir.glob("*.db")):
+        cid = db_path.stem
+        if cid in known_summary_ids:
+            continue
+        try:
+            st = db_path.stat()
+        except OSError:
+            continue
+        cache_key = (str(db_path), st.st_mtime_ns, st.st_size)
+        if cache_key in _SIDE_Q_CACHE:
+            cached = _SIDE_Q_CACHE[cache_key]
+            if cached is not None:
+                results.append(dict(cached))
+            continue
+
+        entry: dict[str, Any] | None = None
+        try:
+            con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+            try:
+                tm = con.execute(
+                    "SELECT trajectory_type FROM trajectory_meta LIMIT 1"
+                ).fetchone()
+                if tm and int(tm[0] or 0) == SIDE_QUESTION_TRAJECTORY_TYPE:
+                    # Find immediate parent conversation from parent_references (last field 6 != cid)
+                    parent_id = ""
+                    preferred_parent = ""
+                    for (pdata,) in con.execute("SELECT data FROM parent_references ORDER BY idx ASC").fetchall():
+                        if not pdata:
+                            continue
+                        for f in decode_fields(pdata):
+                            if f.field_number == 6 and f.wire_type == 2:
+                                ref_cid = f.payload.decode("utf-8", errors="ignore").strip()
+                                if ref_cid and ref_cid != cid:
+                                    parent_id = ref_cid
+                                    if ref_cid in known_summary_ids:
+                                        preferred_parent = ref_cid
+                    resolved_parent = preferred_parent or parent_id
+
+                    step_cnt = int(con.execute("SELECT COUNT(*) FROM steps").fetchone()[0] or 0)
+                    mb = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main'").fetchone()
+                    ws_info = extract_trajectory_workspace_info(mb[0]) if (mb and mb[0]) else {}
+                    uri_enc = ws_info.get("uri_encoded", "")
+                    local_path = ""
+                    if uri_enc:
+                        try:
+                            local_path = uri_to_windows_path(uri_enc)
+                        except ValueError:
+                            local_path = uri_enc
+
+                    preview, last_ts, turn_cnt = _extract_side_question_preview(paths, cid)
+                    if not last_ts:
+                        last_ts = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()
+                    bdir = paths.brain_conv_dir(cid)
+                    entry = {
+                        "conversation_id": cid,
+                        "parent_conversation_id": resolved_parent,
+                        "child_type": "side_question",
+                        "title": preview or f"侧边提问 ({cid[:8]})",
+                        "agent_name": "btw",
+                        "role_name": "侧边提问 (/btw)",
+                        "step_count": step_cnt,
+                        "turn_count": turn_cnt,
+                        "last_modified_time": last_ts,
+                        "project_id": ws_info.get("project_id", ""),
+                        "folder_uri": uri_enc,
+                        "local_path": local_path,
+                        "path_key": normalize_windows_path_key(local_path) if local_path else "",
+                        "db_size": st.st_size,
+                        "brain_size": _dir_size(bdir) if bdir.exists() else 0,
+                        "has_db": True,
+                        "has_brain": bdir.exists(),
+                    }
+            finally:
+                con.close()
+        except Exception:
+            entry = None
+
+        _SIDE_Q_CACHE[cache_key] = entry
+        if entry is not None:
+            results.append(dict(entry))
+
+    results.sort(key=lambda x: x.get("last_modified_time") or "", reverse=True)
+    return results
+
+
 def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> list[dict[str, Any]]:
-    """Read-only scan of all Antigravity conversations and their metadata."""
+    """Read-only scan of all Antigravity conversations, including Fork parents, SubAgents & /btw side-questions."""
     if not paths.summaries_db.exists():
         return []
 
@@ -294,8 +467,8 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
         rows = con.execute(
             """
             SELECT conversation_id, title, preview, step_count, last_modified_time,
-                   workspace_uris, status, project_id, parent_conversation_id,
-                   nesting_depth, group_id
+                   workspace_uris, status, project_id, agent_name, parent_conversation_id,
+                   nesting_depth, group_id, raw_summary
             FROM conversation_summaries
             ORDER BY last_modified_time DESC
             """
@@ -303,11 +476,60 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
     finally:
         con.close()
 
-    children_map: dict[str, list[str]] = {}
+    summary_ids = {r["conversation_id"] for r in rows}
+    side_questions = scan_side_questions(paths, known_summary_ids=summary_ids)
+
+    subagent_children_map: dict[str, list[dict[str, Any]]] = {}
+    side_q_children_map: dict[str, list[dict[str, Any]]] = {}
+    for sq in side_questions:
+        pid = sq.get("parent_conversation_id") or ""
+        if pid:
+            side_q_children_map.setdefault(pid, []).append(
+                {
+                    "conversation_id": sq["conversation_id"],
+                    "child_type": "side_question",
+                    "title": sq["title"],
+                    "agent_name": "btw",
+                    "role_name": "侧边提问 (/btw)",
+                    "step_count": sq["step_count"],
+                    "turn_count": sq["turn_count"],
+                    "last_modified_time": sq["last_modified_time"],
+                    "db_size": sq["db_size"],
+                    "brain_size": sq["brain_size"],
+                }
+            )
+
+    # First pass: collect SubAgent metadata for children attachment
+    subagent_meta_by_id: dict[str, dict[str, Any]] = {}
     for r in rows:
+        cid = r["conversation_id"]
         parent = r["parent_conversation_id"] or ""
-        if parent:
-            children_map.setdefault(parent, []).append(r["conversation_id"])
+        is_sub = bool(parent or int(r["nesting_depth"] or 0) > 0)
+        if is_sub:
+            cdb = paths.conversation_db(cid)
+            bdir = paths.brain_conv_dir(cid)
+            role_info = _read_subagent_role_cached(cdb)
+            agent_name = r["agent_name"] or role_info["agent_type"] or "subagent"
+            role_name = role_info["role_name"]
+            display_title = (
+                r["title"]
+                or (f"{agent_name} · {role_name}" if role_name else f"SubAgent ({agent_name})")
+            )
+            child_entry = {
+                "conversation_id": cid,
+                "child_type": "subagent",
+                "title": display_title,
+                "agent_name": agent_name,
+                "role_name": role_name,
+                "step_count": int(r["step_count"] or 0),
+                "turn_count": 0,
+                "last_modified_time": str(r["last_modified_time"] or ""),
+                "db_size": cdb.stat().st_size if cdb.exists() else 0,
+                "brain_size": _dir_size(bdir) if bdir.exists() else 0,
+            }
+            subagent_meta_by_id[cid] = child_entry
+            if parent:
+                subagent_children_map.setdefault(parent, []).append(child_entry)
 
     result: list[dict[str, Any]] = []
     for r in rows:
@@ -341,10 +563,27 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
         db_size = cdb.stat().st_size if cdb.exists() else 0
         brain_size = _dir_size(bdir) if bdir.exists() else 0
 
+        is_sub = cid in subagent_meta_by_id
+        sub_info = subagent_meta_by_id.get(cid)
+        sub_children = subagent_children_map.get(cid, [])
+        sq_children = side_q_children_map.get(cid, [])
+        all_children = sorted(
+            [*sub_children, *sq_children],
+            key=lambda x: x.get("last_modified_time") or "",
+            reverse=True,
+        )
+
+        title = (
+            flags["custom_title"]
+            or r["title"]
+            or r["preview"]
+            or (sub_info["title"] if sub_info else "(无标题对话)")
+        )
+
         result.append(
             {
                 "conversation_id": cid,
-                "title": flags["custom_title"] or r["title"] or r["preview"] or "(无标题对话)",
+                "title": title,
                 "preview": r["preview"] or "",
                 "step_count": int(r["step_count"] or 0),
                 "last_modified_time": str(r["last_modified_time"] or ""),
@@ -354,9 +593,17 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
                 "path_key": path_key,
                 "project_id": r["project_id"] or "",
                 "project_name": proj.name if proj else (folder_basename(local_path) if local_path else "未绑定项目"),
+                "agent_name": r["agent_name"] or (sub_info["agent_name"] if sub_info else ""),
                 "parent_conversation_id": r["parent_conversation_id"] or "",
                 "nesting_depth": int(r["nesting_depth"] or 0),
-                "child_ids": children_map.get(cid, []),
+                "is_subagent": is_sub,
+                "fork_parent_id": extract_raw_summary_fork_parent(r["raw_summary"]),
+                "children": all_children,
+                "child_ids": [c["conversation_id"] for c in all_children],
+                "subagent_ids": [c["conversation_id"] for c in sub_children],
+                "side_question_ids": [c["conversation_id"] for c in sq_children],
+                "subagent_count": len(sub_children),
+                "side_question_count": len(sq_children),
                 "status": r["status"] or "",
                 "archived": flags["archived"],
                 "pinned": flags["pinned"],
@@ -515,6 +762,14 @@ def move_conversations(
     if not target_ids:
         raise StoreError(f"所选对话均已在目标工作区「{target.name}」中，无需迁移。")
 
+    # Also collect any /btw side-questions (trajectory_type=22) attached to target_ids
+    side_q_ids: list[str] = []
+    if include_children:
+        target_set = set(target_ids)
+        for sq in scan_side_questions(paths, known_summary_ids=set(current_rows.keys())):
+            if sq.get("parent_conversation_id") in target_set:
+                side_q_ids.append(sq["conversation_id"])
+
     prepared_db_blobs: dict[str, bytes] = {}
     prepared_raw_summaries: dict[str, bytes | None] = {}
     hub_updates: dict[str, bytes] = {}
@@ -545,6 +800,16 @@ def move_conversations(
         else:
             prepared_raw_summaries[cid] = raw_blob
 
+    prepared_side_q_blobs: dict[str, bytes] = {}
+    for sq_id in side_q_ids:
+        prepared_side_q_blobs[sq_id] = _precompute_conv_db_blob(
+            paths.conversation_db(sq_id),
+            uri_plain,
+            uri_encoded,
+            target.id,
+            extra_plain_uris=extra_plains,
+        )
+
     prepared_hub_bytes: bytes | None = None
     if hub_updates:
         old_pb = paths.hub_summaries_pb.read_bytes() if paths.hub_summaries_pb.exists() else b""
@@ -552,18 +817,31 @@ def move_conversations(
 
     # Phase 2: Create disambiguated snapshot and write atomically with auto-rollback on error
     short_proj_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in target.name)[:32]
+    side_q_extra_files: list[Path] = []
+    for sq_id in side_q_ids:
+        sq_db = paths.conversation_db(sq_id)
+        side_q_extra_files.extend(
+            [
+                sq_db,
+                sq_db.with_name(sq_db.name + "-wal"),
+                sq_db.with_name(sq_db.name + "-shm"),
+            ]
+        )
     snapshot = create_snapshot(
         paths,
         action=f"move_to_{short_proj_name}_{target.id[:8]}",
         conversation_ids=target_ids,
+        extra_files=side_q_extra_files,
         include_brain=False,
         details=f"目标工作区: {target.name} ({target.id[:8]}) — {target.local_path}",
     )
 
     try:
-        # 1. Write pre-computed trajectory blobs into each conversation's .db
+        # 1. Write pre-computed trajectory blobs into each conversation's .db (plus side-questions)
         for cid in target_ids:
             _write_conv_db_blob(paths.conversation_db(cid), prepared_db_blobs[cid])
+        for sq_id, sq_blob in prepared_side_q_blobs.items():
+            _write_conv_db_blob(paths.conversation_db(sq_id), sq_blob)
 
         # 2. Update conversation_summaries.db (summaries table + FTS5 metadata row) in a single transaction
         con = sqlite3.connect(str(paths.summaries_db))
@@ -629,6 +907,7 @@ def move_conversations(
 
     return {
         "moved_ids": target_ids,
+        "moved_side_question_ids": side_q_ids,
         "skipped_ids": skipped_ids,
         "target_project": target.to_dict(),
         "snapshot_id": snapshot["snapshot_id"],
@@ -652,6 +931,7 @@ def export_bundle(
     output_zip: Path,
     *,
     include_children: bool = True,
+    include_side_questions: bool = True,
     device_name: str | None = None,
     skip_process_check: bool = False,
 ) -> dict[str, Any]:
@@ -664,6 +944,13 @@ def export_bundle(
 
     target_ids = expand_with_children(paths, conversation_ids, include_children=include_children)
     projects = {p.id: p for p in list_projects(paths)}
+
+    side_q_entries: list[dict[str, Any]] = []
+    if include_children and include_side_questions:
+        target_set = set(target_ids)
+        for sq in scan_side_questions(paths):
+            if sq.get("parent_conversation_id") in target_set:
+                side_q_entries.append(sq)
 
     con = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
@@ -770,11 +1057,44 @@ def export_bundle(
                         }
                     )
 
+                manifest_side_qs: list[dict[str, Any]] = []
+                for sq in side_q_entries:
+                    sq_id = sq["conversation_id"]
+                    sq_db = paths.conversation_db(sq_id)
+                    if not sq_db.exists():
+                        continue
+                    validate_conversation_db_schema(sq_db)
+                    clean_sq_db = tmp_root / f"{sq_id}.db"
+                    _copy_sqlite_clean(sq_db, clean_sq_db)
+                    zf.write(clean_sq_db, arcname=f"conversations/{sq_id}.db")
+                    sq_bdir = paths.brain_conv_dir(sq_id)
+                    sq_bcount = 0
+                    if sq_bdir.exists():
+                        for root, _, files in os.walk(sq_bdir):
+                            for fname in files:
+                                full = Path(root) / fname
+                                rel = full.relative_to(sq_bdir).as_posix()
+                                zf.write(full, arcname=f"brain/{sq_id}/{rel}")
+                                sq_bcount += 1
+                    manifest_side_qs.append(
+                        {
+                            "conversation_id": sq_id,
+                            "parent_conversation_id": sq.get("parent_conversation_id", ""),
+                            "title": sq.get("title", ""),
+                            "step_count": sq.get("step_count", 0),
+                            "brain_file_count": sq_bcount,
+                        }
+                    )
+
+                agy_ver = detect_antigravity_version()
                 manifest = {
                     "format_version": BUNDLE_FORMAT_VERSION,
                     "exported_at": datetime.now(timezone.utc).isoformat(),
                     "source_device": device_name or socket.gethostname(),
+                    "source_antigravity_version": agy_ver.get("version", ""),
+                    "source_agy_sync_version": __version__,
                     "conversations": manifest_convs,
+                    "side_questions": manifest_side_qs,
                 }
                 zf.writestr(
                     "manifest.json",
@@ -789,6 +1109,8 @@ def export_bundle(
         "output_path": str(output_zip),
         "size_bytes": output_zip.stat().st_size,
         "conversation_ids": target_ids,
+        "side_question_ids": [sq["conversation_id"] for sq in side_q_entries],
+        "side_question_count": len(side_q_entries),
         "count": len(target_ids),
     }
 
@@ -855,6 +1177,9 @@ def inspect_bundle(paths: AntigravityPaths, bundle_path: Path) -> dict[str, Any]
         "format_version": manifest["format_version"],
         "exported_at": manifest.get("exported_at", ""),
         "source_device": manifest.get("source_device", ""),
+        "source_antigravity_version": manifest.get("source_antigravity_version", ""),
+        "source_agy_sync_version": manifest.get("source_agy_sync_version", ""),
+        "side_question_count": len(manifest.get("side_questions") or []),
         "conversations": items,
     }
 
@@ -1017,22 +1342,59 @@ def import_bundle(
                     hub_updates[cid] = new_raw
                 staged_srows[cid] = srow
 
+            # Stage any bundled /btw side-questions whose parent is being imported
+            selected_cid_set = {e["conversation_id"] for e in entries}
+            side_q_manifest = [
+                sq
+                for sq in (manifest.get("side_questions") or [])
+                if sq.get("parent_conversation_id") in selected_cid_set
+            ]
+            staged_side_q_dbs: dict[str, Path] = {}
+            for sq in side_q_manifest:
+                sq_id = sq["conversation_id"]
+                parent_target = resolved_targets.get(sq["parent_conversation_id"])
+                if not parent_target:
+                    continue
+                db_member = f"conversations/{sq_id}.db"
+                if db_member not in zf.namelist():
+                    continue
+                uri_plain, uri_encoded, extra_plains, _ = _target_uris_for_project(parent_target)
+                tmp_sq = tmp_root / f"{sq_id}.db"
+                tmp_sq.write_bytes(zf.read(db_member))
+                new_blob = _precompute_conv_db_blob(
+                    tmp_sq, uri_plain, uri_encoded, parent_target.id, extra_plain_uris=extra_plains
+                )
+                _write_conv_db_blob(tmp_sq, new_blob)
+                staged_side_q_dbs[sq_id] = tmp_sq
+
             prepared_hub_bytes: bytes | None = None
             if hub_updates:
                 old_pb = paths.hub_summaries_pb.read_bytes() if paths.hub_summaries_pb.exists() else b""
                 prepared_hub_bytes = upsert_agyhub_summaries(old_pb, hub_updates)
 
-            # Phase 2: Create snapshot (including planned new project files as non-existent) and commit
+            # Phase 2: Create snapshot (including planned new project files & side-questions) and commit
             conv_ids = [e["conversation_id"] for e in entries]
             planned_proj_files = [pfile for (_, _, pfile) in planned_new_projects.values()]
+            extra_snap_files: list[Path] = list(planned_proj_files)
+            for sq_id in staged_side_q_dbs:
+                sq_db = paths.conversation_db(sq_id)
+                extra_snap_files.extend(
+                    [
+                        sq_db,
+                        sq_db.with_name(sq_db.name + "-wal"),
+                        sq_db.with_name(sq_db.name + "-shm"),
+                        paths.brain_conv_dir(sq_id),
+                    ]
+                )
             src_dev = manifest.get("source_device") or "bundle"
             snapshot = create_snapshot(
                 paths,
                 action=f"import_{len(conv_ids)}_from_{src_dev}",
                 conversation_ids=conv_ids,
-                extra_files=planned_proj_files,
+                extra_files=extra_snap_files,
                 include_brain=True,
-                details=f"来源: {src_dev} · 导入 {len(conv_ids)} 条对话",
+                details=f"来源: {src_dev} · 导入 {len(conv_ids)} 条对话"
+                + (f"（含 {len(staged_side_q_dbs)} 条侧边提问）" if staged_side_q_dbs else ""),
             )
 
             created_projects: list[dict[str, Any]] = []
@@ -1141,7 +1503,35 @@ def import_bundle(
                 finally:
                     con.close()
 
-                # 7. agyhub_summaries_proto.pb
+                # 7. Write any bundled /btw side-questions (.db + brain/, not in conversation_summaries.db)
+                for sq_id, staged_sq in staged_side_q_dbs.items():
+                    dst_sq_db = paths.conversation_db(sq_id)
+                    dst_sq_db.parent.mkdir(parents=True, exist_ok=True)
+                    _remove_wal_sidecars(dst_sq_db)
+                    shutil.copy2(staged_sq, dst_sq_db)
+
+                    sq_prefix = f"brain/{sq_id}/"
+                    sq_members = [
+                        m for m in zf.namelist() if m.startswith(sq_prefix) and not m.endswith("/")
+                    ]
+                    if sq_members:
+                        tmp_sq_brain = tmp_root / f"brain_{sq_id}"
+                        tmp_sq_brain.mkdir(parents=True, exist_ok=True)
+                        tmp_sq_resolved = tmp_sq_brain.resolve()
+                        for m in sq_members:
+                            rel = m[len(sq_prefix) :]
+                            out_f = (tmp_sq_brain / rel).resolve()
+                            if not out_f.is_relative_to(tmp_sq_resolved):
+                                raise StoreError(f"压缩包成员越出目标目录: {m!r}")
+                            out_f.parent.mkdir(parents=True, exist_ok=True)
+                            out_f.write_bytes(zf.read(m))
+                        dst_sq_brain = paths.brain_conv_dir(sq_id)
+                        if dst_sq_brain.exists():
+                            shutil.rmtree(dst_sq_brain)
+                        dst_sq_brain.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(tmp_sq_brain, dst_sq_brain)
+
+                # 8. agyhub_summaries_proto.pb
                 if prepared_hub_bytes is not None:
                     _atomic_write_bytes(paths.hub_summaries_pb, prepared_hub_bytes)
             except Exception as exc:
@@ -1163,6 +1553,8 @@ def import_bundle(
 
     return {
         "imported_ids": conv_ids,
+        "imported_side_question_ids": list(staged_side_q_dbs.keys()),
+        "side_question_count": len(staged_side_q_dbs),
         "count": len(conv_ids),
         "created_projects": created_projects,
         "remapped": remapped_report,
@@ -1201,13 +1593,25 @@ def _classify_pair(local_item: dict[str, Any] | None, remote_item: dict[str, Any
     return "conflict"
 
 
+def _is_child_conversation(item: dict[str, Any]) -> bool:
+    return bool(
+        item.get("is_subagent")
+        or item.get("parent_conversation_id")
+        or int(item.get("nesting_depth") or 0) > 0
+    )
+
+
 def compare_catalogs(
     local_convs: list[dict[str, Any]],
     remote_convs: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Produce a unified diff table between local and remote conversation catalogs."""
-    l_map = {c["conversation_id"]: c for c in local_convs}
-    r_map = {c["conversation_id"]: c for c in remote_convs}
+    """Produce a unified diff table between local and remote top-level conversation catalogs.
+
+    Excludes SubAgent child trajectories (parent_conversation_id != '' or nesting_depth > 0),
+    which are synced automatically alongside their parent conversations via expand_with_children.
+    """
+    l_map = {c["conversation_id"]: c for c in local_convs if not _is_child_conversation(c)}
+    r_map = {c["conversation_id"]: c for c in remote_convs if not _is_child_conversation(c)}
     all_ids = set(l_map.keys()) | set(r_map.keys())
 
     rows: list[dict[str, Any]] = []
@@ -1227,7 +1631,9 @@ def compare_catalogs(
                 "title": (r_item or l_item)["title"] if status == "remote_newer" else primary["title"],
                 "status": status,
                 "local_path": (l_item or r_item).get("local_path", ""),
+                "path_key": (l_item or r_item).get("path_key", ""),
                 "project_name": (l_item or r_item).get("project_name", ""),
+                "fork_parent_id": (l_item or r_item).get("fork_parent_id", ""),
                 "sort_time": sort_time,
                 "local": l_item,
                 "remote": r_item,

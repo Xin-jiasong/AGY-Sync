@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .paths import AntigravityPaths
-from .store import StoreError, list_conversations
+from .store import StoreError, list_conversations, list_projects, scan_side_questions
 
 
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
@@ -417,11 +417,69 @@ def _fallback_from_fts(paths: AntigravityPaths, conversation_id: str) -> tuple[l
 
 
 def read_conversation_detail(paths: AntigravityPaths, conversation_id: str) -> dict[str, Any]:
-    """Read full structured conversation history and artifacts for the session browser."""
+    """Read full structured conversation history and artifacts for the session browser.
+
+    Supports main conversations, SubAgents (in conversation_summaries.db), and /btw
+    side-questions (trajectory_type=22, stored only in conversations/<id>.db + brain/<id>/).
+    """
     convs = list_conversations(paths, include_hashes=False)
-    conv_info = next((c for c in convs if c["conversation_id"] == conversation_id), None)
-    if not conv_info:
-        raise StoreError(f"未找到对话: {conversation_id}")
+    conv_by_id = {c["conversation_id"]: c for c in convs}
+    raw_conv = conv_by_id.get(conversation_id)
+
+    if raw_conv is not None:
+        conv_info = dict(raw_conv)
+        conv_info["child_type"] = "subagent" if conv_info.get("is_subagent") else "main"
+        pid = conv_info.get("parent_conversation_id") or ""
+        conv_info["parent_title"] = (
+            conv_by_id[pid]["title"] if pid and pid in conv_by_id else ""
+        )
+        fid = conv_info.get("fork_parent_id") or ""
+        conv_info["fork_parent_title"] = (
+            conv_by_id[fid]["title"] if fid and fid in conv_by_id else ""
+        )
+    else:
+        side_qs = scan_side_questions(paths, known_summary_ids=set(conv_by_id.keys()))
+        sq = next((s for s in side_qs if s["conversation_id"] == conversation_id), None)
+        if sq is None:
+            raise StoreError(f"未找到对话: {conversation_id}")
+
+        projects = {p.id: p for p in list_projects(paths)}
+        parent_id = sq.get("parent_conversation_id") or ""
+        parent_conv = conv_by_id.get(parent_id)
+        proj_id = sq.get("project_id") or (parent_conv.get("project_id", "") if parent_conv else "")
+        proj = projects.get(proj_id)
+        conv_info = {
+            "conversation_id": conversation_id,
+            "title": sq.get("title") or "侧边提问",
+            "child_type": "side_question",
+            "is_subagent": False,
+            "is_side_question": True,
+            "parent_conversation_id": parent_id,
+            "parent_title": parent_conv["title"] if parent_conv else "",
+            "fork_parent_id": "",
+            "fork_parent_title": "",
+            "project_id": proj_id,
+            "project_name": (
+                proj.name
+                if proj
+                else (parent_conv.get("project_name", "(未关联工作区)") if parent_conv else "(未关联工作区)")
+            ),
+            "local_path": (
+                proj.local_path
+                if proj
+                else (parent_conv.get("local_path", "") if parent_conv else "")
+            ),
+            "step_count": int(sq.get("step_count") or 0),
+            "last_modified_time": str(sq.get("last_modified_time") or ""),
+            "db_size_bytes": int(sq.get("db_size_bytes") or 0),
+            "children": [],
+            "subagent_ids": [],
+            "side_question_ids": [],
+            "subagent_count": 0,
+            "side_question_count": 0,
+            "agent_name": "btw",
+            "role_name": "侧边提问",
+        }
 
     logs_dir = paths.brain_conv_dir(conversation_id) / ".system_generated" / "logs"
     full_path = logs_dir / "transcript_full.jsonl"
@@ -439,6 +497,13 @@ def read_conversation_detail(paths: AntigravityPaths, conversation_id: str) -> d
         stats.setdefault("retracted_count", 0)
         stats.setdefault("retracted_user_turns", 0)
         source = "fts_fallback"
+
+    # For SubAgent conversations, tag the initial step-0 system task prompt so UI shows it by default
+    if conv_info.get("child_type") == "subagent":
+        for msg in messages:
+            if msg.get("role") == "system":
+                msg["is_subagent_prompt"] = True
+                break
 
     stats["source"] = source
     artifacts = list_conversation_artifacts(paths, conversation_id)

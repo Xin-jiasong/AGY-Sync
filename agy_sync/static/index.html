@@ -18,6 +18,10 @@
       </div>
 
       <div class="status-group">
+        <div class="info-chip" id="localVersionChip" title="本机 Antigravity 与 AGY-Sync 版本">
+          <span class="chip-label">版本</span>
+          <code id="localVerText">检测中...</code>
+        </div>
         <div class="info-chip" title="另一台电脑连接本机时输入的地址">
           <span class="chip-label">本机局域网</span>
           <code id="localLanAddr">加载中...</code>
@@ -62,6 +66,7 @@
           <div class="toolbar-left">
             <div class="segmented" id="moveViewMode">
               <button class="seg-btn active" data-mode="grouped">按工作区分组</button>
+              <button class="seg-btn" data-mode="fork">Fork 分支树</button>
               <button class="seg-btn" data-mode="flat">平铺列表</button>
             </div>
             <select id="moveFilterProject" class="input">
@@ -120,6 +125,7 @@
                 </select>
                 <div class="segmented segmented-sm" id="sessViewMode">
                   <button class="seg-btn active" data-mode="grouped" title="按工作区分组">分组</button>
+                  <button class="seg-btn" data-mode="fork" title="按 Fork 分支关系树形展示">分支树</button>
                   <button class="seg-btn" data-mode="flat" title="按时间平铺">时间</button>
                 </div>
               </div>
@@ -137,6 +143,7 @@
 
             <div id="sessDetailContent" class="session-detail-inner hidden">
               <div class="session-header">
+                <div id="sessContextBanner" class="session-context-banner hidden"></div>
                 <div class="session-header-top">
                   <div class="session-title-block">
                     <h2 id="sessDetailTitle"></h2>
@@ -157,6 +164,7 @@
                     <div class="segmented segmented-sm" id="sessPaneSwitch">
                       <button class="seg-btn active" data-pane="timeline">对话记录</button>
                       <button class="seg-btn" data-pane="artifacts">Artifacts <span id="sessArtifactCount" class="badge">0</span></button>
+                      <button class="seg-btn" data-pane="children">子对话 <span id="sessChildCount" class="badge">0</span></button>
                     </div>
                     <input id="sessInChatSearch" class="input input-sm" type="text" placeholder="对话内过滤关键词..." />
                   </div>
@@ -193,6 +201,8 @@
                   <div class="muted">请选择上方的 Artifact 文件进行预览</div>
                 </div>
               </div>
+
+              <div id="sessChildrenPane" class="session-children-pane hidden"></div>
             </div>
           </section>
         </div>
@@ -229,11 +239,17 @@
             </div>
           </div>
           <div id="lanPeerStatus" class="peer-status hidden"></div>
+          <div id="lanVersionWarn" class="version-warn-banner hidden"></div>
         </div>
 
         <div id="lanDiffSection" class="hidden">
           <div class="toolbar">
             <div class="toolbar-left">
+              <div class="segmented segmented-sm" id="lanViewMode">
+                <button class="seg-btn active" data-mode="grouped">按工作区分组</button>
+                <button class="seg-btn" data-mode="fork">Fork 分支树</button>
+                <button class="seg-btn" data-mode="flat">平铺</button>
+              </div>
               <div class="filter-pills" id="lanFilterPills">
                 <button class="pill active" data-filter="all">全部</button>
                 <button class="pill" data-filter="only_remote">仅对端</button>
@@ -242,32 +258,45 @@
                 <button class="pill" data-filter="conflict">冲突</button>
                 <button class="pill" data-filter="synced">已一致</button>
               </div>
-              <input id="lanSearch" class="input search-input" type="text" placeholder="搜索对话..." />
+              <input id="lanSearch" class="input search-input" type="text" placeholder="搜索对话 / 工作区..." />
             </div>
             <div class="toolbar-right">
-              <label class="checkbox-inline">
+              <label class="checkbox-inline" title="目标端缺少对应本地路径的工作区时自动注册">
                 <input type="checkbox" id="lanAutoCreateProj" checked />
-                缺失工作区按路径自动注册
+                自动注册缺失工作区
               </label>
-              <button id="btnLanPull" class="btn btn-primary" disabled>拉取选中到本地 (Pull)</button>
-              <button id="btnLanPush" class="btn btn-accent" disabled>推送选中到对端 (Push)</button>
+              <label class="checkbox-inline" title="同步主对话时一并同步其 /btw 侧边提问对话">
+                <input type="checkbox" id="lanIncludeSideQuestions" checked />
+                包含侧边提问 (/btw)
+              </label>
             </div>
           </div>
 
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th class="col-check"><input type="checkbox" id="lanCheckAll" /></th>
-                  <th>状态</th>
-                  <th>对话标题</th>
-                  <th>工作区路径</th>
-                  <th>本端 (步骤 / 时间)</th>
-                  <th>对端 (步骤 / 时间)</th>
-                </tr>
-              </thead>
-              <tbody id="lanTableBody"></tbody>
-            </table>
+          <div class="lan-dual-shell">
+            <div class="lan-dual-header">
+              <div class="lan-col-head lan-col-local">
+                <div class="lan-col-title-row">
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="lanLocalCheckAll" />
+                    <strong id="lanLocalColTitle">本端</strong>
+                  </label>
+                  <span id="lanLocalColMeta" class="muted"></span>
+                </div>
+                <button id="btnLanPush" class="btn btn-accent btn-xs" disabled>推送选中到对端 → (0)</button>
+              </div>
+              <div class="lan-col-head-mid">比对</div>
+              <div class="lan-col-head lan-col-remote">
+                <div class="lan-col-title-row">
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="lanRemoteCheckAll" />
+                    <strong id="lanRemoteColTitle">对端</strong>
+                  </label>
+                  <span id="lanRemoteColMeta" class="muted"></span>
+                </div>
+                <button id="btnLanPull" class="btn btn-primary btn-xs" disabled>← 拉取选中到本地 (0)</button>
+              </div>
+            </div>
+            <div id="lanDualBody" class="lan-dual-body"></div>
           </div>
         </div>
       </section>
@@ -283,6 +312,10 @@
             <p class="muted">将选中的对话、Artifacts（brain）、标注与检索索引打包为单个便携压缩包，可用于重装系统冷备或 U 盘迁移。</p>
             <div class="mini-toolbar">
               <label class="checkbox-inline"><input type="checkbox" id="expCheckAll" /> 全选</label>
+              <label class="checkbox-inline" title="导出时一并打包关联的 /btw 侧边提问">
+                <input type="checkbox" id="expIncludeSideQuestions" checked />
+                包含侧边提问
+              </label>
               <input id="expSearch" class="input flex-1" type="text" placeholder="筛选要导出的对话..." />
               <span id="expSelectedCount" class="muted">已选 0 条</span>
             </div>
@@ -340,18 +373,29 @@
       <!-- TAB 5: SNAPSHOTS -->
       <section id="tab-snapshots" class="tab-panel">
         <div class="card">
-          <div class="card-header">
-            <h2>操作前自动快照与回滚</h2>
-            <span class="muted">备份存放位置：<code id="backupRootPath"></code></span>
+          <div class="card-header snap-card-header">
+            <div>
+              <h2>操作前自动快照与回滚</h2>
+              <div class="muted" style="font-size:12px;margin-top:2px;">
+                备份目录：<code id="backupRootPath"></code> · 总占用：<strong id="snapTotalSize">0 B</strong>
+              </div>
+            </div>
+            <div class="snap-settings-bar">
+              <label class="inline-label" for="settingMaxSnapshots">自动保留上限：</label>
+              <input id="settingMaxSnapshots" class="input input-sm" type="number" min="0" max="200" value="20" style="width:74px;" title="0 表示不限制；超出上限后将自动清理最旧快照" />
+              <span class="muted" style="font-size:12px;">个 (0=不限)</span>
+              <button id="btnSaveSnapSettings" class="btn btn-secondary btn-xs">保存并清理</button>
+            </div>
           </div>
-          <p class="muted">每次执行「移动工作区」「局域网拉取/推送」或「离线导入」前，AGY-Sync 都会自动创建完整快照。点击回滚将先展示影响预览，默认仅对涉及的对话执行<strong>行级精准回滚</strong>（不影响之后新增的其他对话），并自动创建回滚前保护快照。</p>
+          <p class="muted">每次执行「移动工作区」「局域网拉取/推送」或「离线导入」前，AGY-Sync 都会自动创建完整快照。点击回滚将先展示影响预览，默认仅对涉及的对话执行<strong>行级精准回滚</strong>；恢复「回滚保护快照」时不会再生成嵌套保护快照。</p>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
                   <th>快照 ID</th>
                   <th>操作 / 详情</th>
-                  <th>涉及对话数</th>
+                  <th>客户端版本</th>
+                  <th>对话 / 大小</th>
                   <th>创建时间</th>
                   <th>操作</th>
                 </tr>

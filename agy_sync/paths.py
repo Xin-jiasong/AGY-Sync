@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from urllib.parse import quote, unquote
 
 
 _DRIVE_URI_RE = re.compile(r"^file:///([a-zA-Z])(?::|%3[aA])(/.*)?$")
+_LOG_LS_VER_RE = re.compile(r"Language server version:\s*([0-9]+\.[0-9]+\.[0-9A-Za-z._-]+)")
+_LOG_MAIN_VER_RE = re.compile(r"Starting app \(v([0-9]+\.[0-9]+\.[0-9A-Za-z._-]+)\)")
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,14 @@ class AntigravityPaths:
             gemini_root=home / ".gemini",
             backup_root=home / ".agy-sync" / "backups",
         )
+
+    @property
+    def agy_sync_home(self) -> Path:
+        return self.backup_root.parent
+
+    @property
+    def settings_file(self) -> Path:
+        return self.agy_sync_home / "settings.json"
 
     @property
     def antigravity_dir(self) -> Path:
@@ -122,3 +133,69 @@ def folder_basename(path_or_uri: str) -> str:
         return ""
     parts = re.split(r"[\\/]", cleaned)
     return parts[-1] if parts else cleaned
+
+
+def _read_pe_file_version(exe_path: Path) -> str:
+    """Read FileVersion / ProductVersion from a Windows PE executable using ctypes."""
+    if os.name != "nt" or not exe_path.exists():
+        return ""
+    try:
+        ver_dll = ctypes.windll.version
+        size = ver_dll.GetFileVersionInfoSizeW(str(exe_path), None)
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not ver_dll.GetFileVersionInfoW(str(exe_path), 0, size, buf):
+            return ""
+        for sub in (
+            r"\StringFileInfo\040904b0\FileVersion",
+            r"\StringFileInfo\040904e4\FileVersion",
+            r"\StringFileInfo\040904b0\ProductVersion",
+        ):
+            ptr = ctypes.c_void_p()
+            ln = ctypes.c_uint()
+            if ver_dll.VerQueryValueW(buf, sub, ctypes.byref(ptr), ctypes.byref(ln)) and ln.value > 1:
+                val = ctypes.wstring_at(ptr.value, ln.value - 1).strip()
+                if val:
+                    # Normalize 4-part "2.39.0.0" to "2.39.0" if trailing .0
+                    parts = val.split(".")
+                    if len(parts) == 4 and parts[3] == "0":
+                        val = ".".join(parts[:3])
+                    return val
+    except Exception:
+        return ""
+    return ""
+
+
+def detect_antigravity_version() -> dict[str, str]:
+    """Detect installed Antigravity client version on Windows (PE header -> logs fallback)."""
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    if local_app:
+        exe = Path(local_app) / "Programs" / "antigravity" / "Antigravity.exe"
+        ver = _read_pe_file_version(exe)
+        if ver:
+            return {"version": ver, "source": "exe_pe"}
+
+    roaming_app = os.environ.get("APPDATA") or ""
+    if roaming_app:
+        logs_dir = Path(roaming_app) / "Antigravity" / "logs"
+        for fname, regex in (
+            ("language_server.log", _LOG_LS_VER_RE),
+            ("main.log", _LOG_MAIN_VER_RE),
+        ):
+            lp = logs_dir / fname
+            if lp.exists():
+                try:
+                    # Read tail 128 KB for speed
+                    size = lp.stat().st_size
+                    with lp.open("rb") as fh:
+                        if size > 131072:
+                            fh.seek(size - 131072)
+                        tail = fh.read().decode("utf-8", errors="ignore")
+                    matches = regex.findall(tail)
+                    if matches:
+                        return {"version": matches[-1], "source": f"log:{fname}"}
+                except OSError:
+                    continue
+
+    return {"version": "", "source": "unknown"}

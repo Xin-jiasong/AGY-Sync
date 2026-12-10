@@ -355,6 +355,40 @@ def extract_trajectory_workspace_info(blob: bytes) -> dict[str, str]:
     return info
 
 
+def extract_raw_summary_fork_parent(blob: bytes | None) -> str:
+    """Extract direct fork parent conversation_id (field 24) from raw_summary protobuf."""
+    if not blob:
+        return ""
+    try:
+        for f in decode_fields(blob):
+            if f.field_number == 24 and f.wire_type == 2:
+                val = f.payload.decode("utf-8", errors="ignore").strip()
+                if val:
+                    return val
+    except Exception:
+        return ""
+    return ""
+
+
+def extract_subagent_role(blob: bytes | None) -> dict[str, str]:
+    """Extract SubAgent type and role name from trajectory_metadata_blob.field 8."""
+    info = {"agent_type": "", "role_name": ""}
+    if not blob:
+        return info
+    try:
+        for f in decode_fields(blob):
+            if f.field_number == 8 and f.wire_type == 2:
+                for sf in decode_fields(f.payload):
+                    if sf.field_number == 1 and sf.wire_type == 2 and not info["agent_type"]:
+                        info["agent_type"] = sf.payload.decode("utf-8", errors="ignore").strip()
+                    elif sf.field_number == 2 and sf.wire_type == 2 and not info["role_name"]:
+                        info["role_name"] = sf.payload.decode("utf-8", errors="ignore").strip()
+                break
+    except Exception:
+        return info
+    return info
+
+
 def upsert_agyhub_summaries(pb_bytes: bytes, updates: dict[str, bytes]) -> bytes:
     """Update or append conversation raw_summary entries in agyhub_summaries_proto.pb.
 
