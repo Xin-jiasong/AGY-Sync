@@ -337,6 +337,7 @@ def create_snapshot(
     recommended_mode: str = "",
     is_rollback_guard: bool = False,
     auto_prune: bool = True,
+    side_question_ids: Iterable[str] = (),
 ) -> dict:
     """Create a restorable pre-write snapshot of all files that may be touched."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
@@ -347,6 +348,7 @@ def create_snapshot(
     files_dir.mkdir(parents=True, exist_ok=True)
 
     conv_list = list(dict.fromkeys(conversation_ids))
+    side_q_list = list(dict.fromkeys(side_question_ids))
     targets: list[Path] = [
         paths.summaries_db,
         paths.summaries_db.with_name(paths.summaries_db.name + "-wal"),
@@ -415,6 +417,7 @@ def create_snapshot(
         "antigravity_version_source": ver_info.get("source") or "",
         "agy_sync_version": __version__,
         "conversation_ids": conv_list,
+        "side_question_ids": side_q_list,
         "total_conversations_at_snapshot": len(index_snapshot),
         "index_snapshot": index_snapshot,
         "entries": entries,
@@ -498,6 +501,7 @@ def preview_rollback(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     target_ids = set(meta.get("conversation_ids") or [])
+    side_q_ids = set(meta.get("side_question_ids") or [])
 
     # Prefer recorded index_snapshot; fall back to reading backed-up summaries DB for legacy snapshots
     snap_index = meta.get("index_snapshot")
@@ -547,7 +551,7 @@ def preview_rollback(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any
     snaps = list_snapshots(paths)
     is_latest = bool(snaps and snaps[0]["snapshot_id"] == snapshot_id)
     can_surgical = (
-        bool(target_ids)
+        bool(target_ids or side_q_ids)
         and _find_snapshot_entry_path(snap_dir, meta, "conversation_summaries.db") is not None
     )
     explicit_rec = str(meta.get("recommended_mode") or "")
@@ -573,6 +577,7 @@ def preview_rollback(paths: AntigravityPaths, snapshot_id: str) -> dict[str, Any
         "current_agy_sync_version": __version__,
         "version_mismatch": version_mismatch,
         "target_conversation_ids": sorted(target_ids),
+        "target_side_question_ids": sorted(side_q_ids),
         "snapshot_total_count": len(snap_index),
         "current_total_count": len(cur_index),
         "is_latest_snapshot": is_latest,
@@ -589,13 +594,14 @@ def _restore_surgical(
     snap_dir: Path,
     meta: dict,
 ) -> tuple[int, int]:
-    """Surgically restore ONLY the conversations affected by this snapshot.
+    """Surgically restore ONLY the conversations and side-questions affected by this snapshot.
 
     Preserves all conversations added or updated after the snapshot in both
     conversation_summaries.db and agyhub_summaries_proto.pb.
     """
     target_ids = list(dict.fromkeys(meta.get("conversation_ids") or []))
-    if not target_ids:
+    side_q_ids = list(dict.fromkeys(meta.get("side_question_ids") or []))
+    if not target_ids and not side_q_ids:
         raise SafetyError("该快照未记录目标对话列表，仅支持整文件回滚。")
 
     files_dir = snap_dir / "files"
@@ -636,7 +642,7 @@ def _restore_surgical(
                 removed += 1
 
     # Clean stale WAL sidecars on restored conversation DBs if snapshot didn't have them
-    for cid in target_ids:
+    for cid in [*target_ids, *side_q_ids]:
         cdb = paths.conversation_db(cid)
         if not cdb.exists():
             _remove_wal_sidecars(cdb)
@@ -708,6 +714,18 @@ def _restore_surgical(
                             "INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
                             (prow[0], prow[1]),
                         )
+
+                # Also restore/remove conversation_parents rows for /btw side-questions
+                for sq_id in side_q_ids:
+                    dst_con.execute("DELETE FROM conversation_parents WHERE conversation_id = ?", (sq_id,))
+                    for prow in src_con.execute(
+                        "SELECT conversation_id, parent_id FROM conversation_parents WHERE conversation_id = ?",
+                        (sq_id,),
+                    ).fetchall():
+                        dst_con.execute(
+                            "INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
+                            (prow[0], prow[1]),
+                        )
             dst_con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             src_con.close()
@@ -716,7 +734,7 @@ def _restore_surgical(
     # 3. Surgically restore target_ids in agyhub_summaries_proto.pb
     # Even if hub.pb did not exist at snapshot time (snap_hub is None), remove newly imported entries.
     snap_hub = _find_snapshot_entry_path(snap_dir, meta, "agyhub_summaries_proto.pb")
-    if paths.hub_summaries_pb.exists():
+    if target_ids and paths.hub_summaries_pb.exists():
         snap_entries = extract_agyhub_entries(snap_hub.read_bytes()) if snap_hub else {}
         cur_pb = paths.hub_summaries_pb.read_bytes()
         to_upsert = {cid: snap_entries[cid] for cid in target_ids if cid in snap_entries}
@@ -760,6 +778,7 @@ def restore_snapshot(
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     target_ids = meta.get("conversation_ids") or []
+    side_q_ids = meta.get("side_question_ids") or []
     is_guard = _is_rollback_guard_meta(meta)
 
     # Anti-nested rollback: restoring a rollback-guard snapshot undoes a previous rollback
@@ -784,6 +803,7 @@ def restore_snapshot(
             paths,
             action=f"pre_rollback_{mode}",
             conversation_ids=target_ids,
+            side_question_ids=side_q_ids,
             extra_files=extra_paths,
             include_brain=True,
             details=f"回滚 {snapshot_id} ({mode}) 前自动保护快照",

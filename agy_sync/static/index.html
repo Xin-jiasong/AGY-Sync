@@ -64,10 +64,11 @@
       <section id="tab-move" class="tab-panel active">
         <div class="toolbar">
           <div class="toolbar-left">
-            <div class="segmented" id="moveViewMode">
-              <button class="seg-btn active" data-mode="grouped">按工作区分组</button>
-              <button class="seg-btn" data-mode="fork">Fork 分支树</button>
-              <button class="seg-btn" data-mode="flat">平铺列表</button>
+            <div class="view-menu-wrap" data-view-scope="move">
+              <button type="button" class="btn btn-secondary btn-view-trigger" data-view-scope="move">
+                ⚙ 显示选项：<span class="view-menu-summary" id="moveViewSummary">按项目 · 最近更新 · 分支树</span> ▾
+              </button>
+              <div class="view-menu-popover hidden" id="moveViewPopover"></div>
             </div>
             <select id="moveFilterProject" class="input">
               <option value="">全部工作区</option>
@@ -123,13 +124,17 @@
                 <select id="sessFilterProject" class="input flex-1">
                   <option value="">全部工作区</option>
                 </select>
-                <div class="segmented segmented-sm" id="sessViewMode">
-                  <button class="seg-btn active" data-mode="grouped" title="按工作区分组">分组</button>
-                  <button class="seg-btn" data-mode="fork" title="按 Fork 分支关系树形展示">分支树</button>
-                  <button class="seg-btn" data-mode="flat" title="按时间平铺">时间</button>
+                <div class="view-menu-wrap view-menu-right" data-view-scope="sess">
+                  <button type="button" class="btn btn-secondary btn-xs btn-view-trigger" data-view-scope="sess" title="分组方式、排序方式与显示设置">
+                    ⚙ 显示 ▾
+                  </button>
+                  <div class="view-menu-popover hidden" id="sessViewPopover"></div>
                 </div>
               </div>
-              <div id="sessCountBar" class="muted sidebar-meta">共 0 条会话</div>
+              <div class="sidebar-meta-row">
+                <span id="sessCountBar" class="muted sidebar-meta">共 0 条会话</span>
+                <span id="sessViewSummary" class="muted sidebar-view-tag">按项目 · 最近更新</span>
+              </div>
             </div>
             <div id="sessListWrap" class="session-list"></div>
           </aside>
@@ -245,10 +250,11 @@
         <div id="lanDiffSection" class="hidden">
           <div class="toolbar">
             <div class="toolbar-left">
-              <div class="segmented segmented-sm" id="lanViewMode">
-                <button class="seg-btn active" data-mode="grouped">按工作区分组</button>
-                <button class="seg-btn" data-mode="fork">Fork 分支树</button>
-                <button class="seg-btn" data-mode="flat">平铺</button>
+              <div class="view-menu-wrap" data-view-scope="lan">
+                <button type="button" class="btn btn-secondary btn-view-trigger" data-view-scope="lan">
+                  ⚙ 显示选项：<span class="view-menu-summary" id="lanViewSummary">按项目 · 最近更新 · 分支树</span> ▾
+                </button>
+                <div class="view-menu-popover hidden" id="lanViewPopover"></div>
               </div>
               <div class="filter-pills" id="lanFilterPills">
                 <button class="pill active" data-filter="all">全部</button>
@@ -258,16 +264,12 @@
                 <button class="pill" data-filter="conflict">冲突</button>
                 <button class="pill" data-filter="synced">已一致</button>
               </div>
-              <input id="lanSearch" class="input search-input" type="text" placeholder="搜索对话 / 工作区..." />
+              <input id="lanSearch" class="input search-input" type="text" placeholder="搜索对话 / 工作区 / 子对话..." />
             </div>
             <div class="toolbar-right">
               <label class="checkbox-inline" title="目标端缺少对应本地路径的工作区时自动注册">
                 <input type="checkbox" id="lanAutoCreateProj" checked />
                 自动注册缺失工作区
-              </label>
-              <label class="checkbox-inline" title="同步主对话时一并同步其 /btw 侧边提问对话">
-                <input type="checkbox" id="lanIncludeSideQuestions" checked />
-                包含侧边提问 (/btw)
               </label>
             </div>
           </div>

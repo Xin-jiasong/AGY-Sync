@@ -30,6 +30,7 @@ from .paths import (
 from .proto_wire import (
     ProtoWireError,
     decode_fields,
+    extract_raw_summary_created_time,
     extract_raw_summary_fork_parent,
     extract_subagent_role,
     extract_trajectory_workspace_info,
@@ -352,6 +353,7 @@ def _extract_side_question_preview(paths: AntigravityPaths, cid: str) -> tuple[s
 def scan_side_questions(
     paths: AntigravityPaths,
     known_summary_ids: set[str] | None = None,
+    include_hashes: bool = False,
 ) -> list[dict[str, Any]]:
     """Scan conversations/*.db not in conversation_summaries.db for /btw side-questions (trajectory_type=22)."""
     if not paths.conversations_dir.exists():
@@ -380,7 +382,11 @@ def scan_side_questions(
         if cache_key in _SIDE_Q_CACHE:
             cached = _SIDE_Q_CACHE[cache_key]
             if cached is not None:
-                results.append(dict(cached))
+                item = dict(cached)
+                if include_hashes:
+                    item["db_sha256"] = _sha256_file(db_path)
+                    item["content_fingerprint"] = _logical_content_fingerprint(db_path)
+                results.append(item)
             continue
 
         entry: dict[str, Any] | None = None
@@ -439,6 +445,8 @@ def scan_side_questions(
                         "brain_size": _dir_size(bdir) if bdir.exists() else 0,
                         "has_db": True,
                         "has_brain": bdir.exists(),
+                        "db_sha256": "",
+                        "content_fingerprint": "",
                     }
             finally:
                 con.close()
@@ -447,7 +455,11 @@ def scan_side_questions(
 
         _SIDE_Q_CACHE[cache_key] = entry
         if entry is not None:
-            results.append(dict(entry))
+            item = dict(entry)
+            if include_hashes:
+                item["db_sha256"] = _sha256_file(db_path)
+                item["content_fingerprint"] = _logical_content_fingerprint(db_path)
+            results.append(item)
 
     results.sort(key=lambda x: x.get("last_modified_time") or "", reverse=True)
     return results
@@ -477,7 +489,9 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
         con.close()
 
     summary_ids = {r["conversation_id"] for r in rows}
-    side_questions = scan_side_questions(paths, known_summary_ids=summary_ids)
+    side_questions = scan_side_questions(
+        paths, known_summary_ids=summary_ids, include_hashes=include_hashes
+    )
 
     subagent_children_map: dict[str, list[dict[str, Any]]] = {}
     side_q_children_map: dict[str, list[dict[str, Any]]] = {}
@@ -496,6 +510,8 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
                     "last_modified_time": sq["last_modified_time"],
                     "db_size": sq["db_size"],
                     "brain_size": sq["brain_size"],
+                    "db_sha256": sq.get("db_sha256", ""),
+                    "content_fingerprint": sq.get("content_fingerprint", ""),
                 }
             )
 
@@ -526,6 +542,8 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
                 "last_modified_time": str(r["last_modified_time"] or ""),
                 "db_size": cdb.stat().st_size if cdb.exists() else 0,
                 "brain_size": _dir_size(bdir) if bdir.exists() else 0,
+                "db_sha256": _sha256_file(cdb) if (include_hashes and cdb.exists()) else "",
+                "content_fingerprint": _logical_content_fingerprint(cdb) if (include_hashes and cdb.exists()) else "",
             }
             subagent_meta_by_id[cid] = child_entry
             if parent:
@@ -580,13 +598,17 @@ def list_conversations(paths: AntigravityPaths, include_hashes: bool = True) -> 
             or (sub_info["title"] if sub_info else "(无标题对话)")
         )
 
+        last_mod_str = str(r["last_modified_time"] or "")
+        created_str = extract_raw_summary_created_time(r["raw_summary"]) or last_mod_str
+
         result.append(
             {
                 "conversation_id": cid,
                 "title": title,
                 "preview": r["preview"] or "",
                 "step_count": int(r["step_count"] or 0),
-                "last_modified_time": str(r["last_modified_time"] or ""),
+                "last_modified_time": last_mod_str,
+                "created_time": created_str,
                 "workspace_uris": uris,
                 "folder_uri": primary_uri or (proj.folder_uri if proj else ""),
                 "local_path": local_path,
@@ -932,21 +954,34 @@ def export_bundle(
     *,
     include_children: bool = True,
     include_side_questions: bool = True,
+    side_question_ids: list[str] | None = None,
     device_name: str | None = None,
     skip_process_check: bool = False,
 ) -> dict[str, Any]:
-    """Export selected conversations into a self-contained .agysync.zip archive."""
-    if not conversation_ids:
+    """Export selected conversations (and/or explicit /btw side-questions) into an .agysync.zip archive."""
+    explicit_sq_ids = list(dict.fromkeys(side_question_ids)) if side_question_ids is not None else None
+    if not conversation_ids and not explicit_sq_ids:
         raise StoreError("请至少选择一条要导出的对话。")
 
     assert_antigravity_closed(skip_process_check=skip_process_check)
     validate_summaries_schema(paths)
 
-    target_ids = expand_with_children(paths, conversation_ids, include_children=include_children)
+    target_ids = (
+        expand_with_children(paths, conversation_ids, include_children=include_children)
+        if conversation_ids
+        else []
+    )
     projects = {p.id: p for p in list_projects(paths)}
 
     side_q_entries: list[dict[str, Any]] = []
-    if include_children and include_side_questions:
+    if explicit_sq_ids is not None:
+        if explicit_sq_ids:
+            all_sqs = {sq["conversation_id"]: sq for sq in scan_side_questions(paths)}
+            for sid in explicit_sq_ids:
+                if sid not in all_sqs:
+                    raise StoreError(f"未找到指定的侧边提问对话: {sid}")
+                side_q_entries.append(all_sqs[sid])
+    elif include_children and include_side_questions and target_ids:
         target_set = set(target_ids)
         for sq in scan_side_questions(paths):
             if sq.get("parent_conversation_id") in target_set:
@@ -1076,6 +1111,20 @@ def export_bundle(
                                 rel = full.relative_to(sq_bdir).as_posix()
                                 zf.write(full, arcname=f"brain/{sq_id}/{rel}")
                                 sq_bcount += 1
+                    sq_parent_rows = [
+                        {"conversation_id": pr[0], "parent_id": pr[1]}
+                        for pr in con.execute(
+                            "SELECT conversation_id, parent_id FROM conversation_parents WHERE conversation_id = ?",
+                            (sq_id,),
+                        ).fetchall()
+                    ]
+                    if not sq_parent_rows and sq.get("parent_conversation_id"):
+                        sq_parent_rows = [
+                            {
+                                "conversation_id": sq_id,
+                                "parent_id": sq["parent_conversation_id"],
+                            }
+                        ]
                     manifest_side_qs.append(
                         {
                             "conversation_id": sq_id,
@@ -1083,6 +1132,7 @@ def export_bundle(
                             "title": sq.get("title", ""),
                             "step_count": sq.get("step_count", 0),
                             "brain_file_count": sq_bcount,
+                            "parent_rows": sq_parent_rows,
                         }
                     )
 
@@ -1211,14 +1261,63 @@ def import_bundle(
             raise StoreError(f"不支持的导出包版本: {manifest.get('format_version')}")
 
         all_entries = manifest.get("conversations", [])
+        all_side_qs = manifest.get("side_questions") or []
         if selected_ids is not None:
             wanted = set(selected_ids)
             entries = [e for e in all_entries if e["conversation_id"] in wanted]
+            selected_entry_ids = {e["conversation_id"] for e in entries}
+            side_q_manifest_raw = [
+                sq
+                for sq in all_side_qs
+                if sq["conversation_id"] in wanted
+                or sq.get("parent_conversation_id") in selected_entry_ids
+            ]
         else:
             entries = list(all_entries)
+            side_q_manifest_raw = list(all_side_qs)
 
-        if not entries:
+        if not entries and not side_q_manifest_raw:
             raise StoreError("没有选中任何可导入的对话。")
+
+        # Read existing local conversation summaries so we can enforce child-parent preconditions
+        # and resolve target workspace when importing standalone child conversations.
+        existing_local_parents: dict[str, tuple[str, str]] = {}
+        rcon = sqlite3.connect(f"file:{paths.summaries_db.as_posix()}?mode=ro", uri=True)
+        try:
+            for r_cid, r_pid, r_uris in rcon.execute(
+                "SELECT conversation_id, project_id, workspace_uris FROM conversation_summaries"
+            ).fetchall():
+                existing_local_parents[str(r_cid)] = (str(r_pid or ""), str(r_uris or "[]"))
+        finally:
+            rcon.close()
+
+        selected_cid_set = {e["conversation_id"] for e in entries}
+        for entry in entries:
+            srow_raw = entry.get("summary_row") or {}
+            parent_cid = str(_decode_cell(srow_raw.get("parent_conversation_id")) or "")
+            if (
+                parent_cid
+                and parent_cid not in selected_cid_set
+                and parent_cid not in existing_local_parents
+            ):
+                raise StoreError(
+                    f"无法导入子对话 {entry['conversation_id'][:8]}："
+                    f"目标端不存在其主对话 {parent_cid[:8]}，请先同步主对话。"
+                )
+
+        for sq in side_q_manifest_raw:
+            parent_cid = str(sq.get("parent_conversation_id") or "")
+            if (
+                not parent_cid
+                or (
+                    parent_cid not in selected_cid_set
+                    and parent_cid not in existing_local_parents
+                )
+            ):
+                raise StoreError(
+                    f"无法导入侧边提问 {sq['conversation_id'][:8]}："
+                    f"目标端不存在其主对话 {parent_cid[:8] or '未知'}，请先同步主对话。"
+                )
 
         # Resolve target projects for every selected conversation before writing anything
         local_projects = list_projects(paths)
@@ -1342,22 +1441,37 @@ def import_bundle(
                     hub_updates[cid] = new_raw
                 staged_srows[cid] = srow
 
-            # Stage any bundled /btw side-questions whose parent is being imported
-            selected_cid_set = {e["conversation_id"] for e in entries}
-            side_q_manifest = [
-                sq
-                for sq in (manifest.get("side_questions") or [])
-                if sq.get("parent_conversation_id") in selected_cid_set
-            ]
+            # Stage any bundled /btw side-questions (parent is either in this batch or already on target)
             staged_side_q_dbs: dict[str, Path] = {}
-            for sq in side_q_manifest:
+            staged_side_q_entries: list[dict[str, Any]] = []
+            for sq in side_q_manifest_raw:
                 sq_id = sq["conversation_id"]
-                parent_target = resolved_targets.get(sq["parent_conversation_id"])
+                pid = str(sq.get("parent_conversation_id") or "")
+                parent_target = resolved_targets.get(pid)
+                if parent_target is None and pid in existing_local_parents:
+                    loc_pid, loc_uris_json = existing_local_parents[pid]
+                    parent_target = by_id.get(loc_pid)
+                    if parent_target is None:
+                        try:
+                            loc_uris = json.loads(loc_uris_json or "[]")
+                        except Exception:
+                            loc_uris = []
+                        for lu in loc_uris:
+                            try:
+                                lp = uri_to_windows_path(lu)
+                                pk = normalize_windows_path_key(lp)
+                                if pk in by_path_key:
+                                    parent_target = by_path_key[pk]
+                                    break
+                            except ValueError:
+                                continue
                 if not parent_target:
-                    continue
+                    raise StoreError(
+                        f"无法解析侧边提问 {sq_id[:8]} 的主对话工作区（主对话 {pid[:8]} 未绑定本地工作区）。"
+                    )
                 db_member = f"conversations/{sq_id}.db"
                 if db_member not in zf.namelist():
-                    continue
+                    raise StoreError(f"导入包缺少侧边提问数据库文件: {db_member}")
                 uri_plain, uri_encoded, extra_plains, _ = _target_uris_for_project(parent_target)
                 tmp_sq = tmp_root / f"{sq_id}.db"
                 tmp_sq.write_bytes(zf.read(db_member))
@@ -1366,6 +1480,7 @@ def import_bundle(
                 )
                 _write_conv_db_blob(tmp_sq, new_blob)
                 staged_side_q_dbs[sq_id] = tmp_sq
+                staged_side_q_entries.append(sq)
 
             prepared_hub_bytes: bytes | None = None
             if hub_updates:
@@ -1374,9 +1489,10 @@ def import_bundle(
 
             # Phase 2: Create snapshot (including planned new project files & side-questions) and commit
             conv_ids = [e["conversation_id"] for e in entries]
+            sq_ids_list = list(staged_side_q_dbs.keys())
             planned_proj_files = [pfile for (_, _, pfile) in planned_new_projects.values()]
             extra_snap_files: list[Path] = list(planned_proj_files)
-            for sq_id in staged_side_q_dbs:
+            for sq_id in sq_ids_list:
                 sq_db = paths.conversation_db(sq_id)
                 extra_snap_files.extend(
                     [
@@ -1387,14 +1503,16 @@ def import_bundle(
                     ]
                 )
             src_dev = manifest.get("source_device") or "bundle"
+            snap_count = len(conv_ids) or len(sq_ids_list)
             snapshot = create_snapshot(
                 paths,
-                action=f"import_{len(conv_ids)}_from_{src_dev}",
+                action=f"import_{snap_count}_from_{src_dev}",
                 conversation_ids=conv_ids,
+                side_question_ids=sq_ids_list,
                 extra_files=extra_snap_files,
                 include_brain=True,
                 details=f"来源: {src_dev} · 导入 {len(conv_ids)} 条对话"
-                + (f"（含 {len(staged_side_q_dbs)} 条侧边提问）" if staged_side_q_dbs else ""),
+                + (f"（含 {len(sq_ids_list)} 条侧边提问）" if sq_ids_list else ""),
             )
 
             created_projects: list[dict[str, Any]] = []
@@ -1499,6 +1617,26 @@ def import_bundle(
                                     "target_local_path": target.local_path,
                                 }
                             )
+
+                        # 6b. Register /btw side-questions in conversation_parents table so Antigravity
+                        # natively discovers and displays side-question links on the parent conversation.
+                        for sq in staged_side_q_entries:
+                            sq_id = sq["conversation_id"]
+                            p_rows = sq.get("parent_rows") or (
+                                [
+                                    {
+                                        "conversation_id": sq_id,
+                                        "parent_id": sq["parent_conversation_id"],
+                                    }
+                                ]
+                                if sq.get("parent_conversation_id")
+                                else []
+                            )
+                            for pr in p_rows:
+                                con.execute(
+                                    "INSERT OR REPLACE INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)",
+                                    (pr["conversation_id"], pr["parent_id"]),
+                                )
                     con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 finally:
                     con.close()
@@ -1625,6 +1763,54 @@ def compare_catalogs(
             str((l_item or {}).get("last_modified_time") or ""),
             str((r_item or {}).get("last_modified_time") or ""),
         )
+        created_time = str(
+            (l_item or {}).get("created_time")
+            or (r_item or {}).get("created_time")
+            or sort_time
+        )
+        archived = (
+            bool(l_item.get("archived") and r_item.get("archived"))
+            if (l_item and r_item)
+            else bool(primary.get("archived"))
+        )
+
+        # Pair and diff all children (both SubAgents and /btw side-questions) under this parent
+        l_children = {
+            ch["conversation_id"]: ch for ch in ((l_item or {}).get("children") or [])
+        }
+        r_children = {
+            ch["conversation_id"]: ch for ch in ((r_item or {}).get("children") or [])
+        }
+        children_diff: list[dict[str, Any]] = []
+        for ch_id in set(l_children.keys()) | set(r_children.keys()):
+            l_ch = l_children.get(ch_id)
+            r_ch = r_children.get(ch_id)
+            ch_status = _classify_pair(l_ch, r_ch)
+            ch_primary = l_ch or r_ch
+            assert ch_primary is not None
+            ch_sort_time = max(
+                str((l_ch or {}).get("last_modified_time") or ""),
+                str((r_ch or {}).get("last_modified_time") or ""),
+            )
+            children_diff.append(
+                {
+                    "conversation_id": ch_id,
+                    "parent_conversation_id": cid,
+                    "child_type": ch_primary.get("child_type", "subagent"),
+                    "title": (
+                        (r_ch or l_ch)["title"]
+                        if ch_status == "remote_newer"
+                        else ch_primary.get("title", "")
+                    ),
+                    "status": ch_status,
+                    "sort_time": ch_sort_time,
+                    "local": l_ch,
+                    "remote": r_ch,
+                }
+            )
+        children_diff.sort(key=lambda x: x["sort_time"], reverse=True)
+        children_diff_count = sum(1 for x in children_diff if x["status"] != "synced")
+
         rows.append(
             {
                 "conversation_id": cid,
@@ -1635,6 +1821,11 @@ def compare_catalogs(
                 "project_name": (l_item or r_item).get("project_name", ""),
                 "fork_parent_id": (l_item or r_item).get("fork_parent_id", ""),
                 "sort_time": sort_time,
+                "created_time": created_time,
+                "archived": archived,
+                "children_diff": children_diff,
+                "children_diff_count": children_diff_count,
+                "children_has_diff": children_diff_count > 0,
                 "local": l_item,
                 "remote": r_item,
             }

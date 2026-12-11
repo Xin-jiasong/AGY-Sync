@@ -1,10 +1,30 @@
+const VIEW_GROUP_OPTIONS = [
+  { value: "project", label: "按项目分组", short: "按项目" },
+  { value: "none", label: "无（平铺）", short: "平铺" },
+];
+
+const VIEW_SORT_OPTIONS = [
+  { value: "updated", label: "按最近更新", short: "最近更新" },
+  { value: "created", label: "按创建时间", short: "创建时间" },
+  { value: "title", label: "按标题名称", short: "标题" },
+  { value: "steps", label: "按步骤数", short: "步骤数" },
+  { value: "size", label: "按体积大小", short: "体积" },
+];
+
+function defaultViewOpts() {
+  return { groupBy: "project", sortBy: "updated", forkTree: true, showArchived: true };
+}
+
 const state = {
   status: null,
-  moveViewMode: "grouped", // "grouped" | "fork" | "flat"
+  viewOpts: {
+    move: defaultViewOpts(),
+    sess: defaultViewOpts(),
+    lan: defaultViewOpts(),
+  },
   moveCollapsedGroups: new Set(),
   moveSelected: new Set(),
   // Session browser
-  sessViewMode: "grouped", // "grouped" | "fork" | "flat"
   sessCollapsedGroups: new Set(),
   sessExpandedChildren: new Set(),
   sessActiveId: null,
@@ -18,17 +38,19 @@ const state = {
   impItems: [],
   impSelected: new Set(),
   impOverrides: {},
-  // LAN sync (dual-pane aligned)
+  // LAN sync (dual-pane aligned + per-child selective sync)
   lanPeer: null,
   lanVersionCheck: null,
   lanLocalDeviceName: "",
   lanLocalProjects: [],
   lanDiff: [],
   lanFilter: "all",
-  lanViewMode: "grouped", // "grouped" | "fork" | "flat"
   lanCollapsedGroups: new Set(),
-  lanPushSelected: new Set(),
-  lanPullSelected: new Set(),
+  lanExpandedChildren: new Set(),
+  lanPushSelected: new Set(),       // main conversation IDs selected on left (local -> remote)
+  lanPullSelected: new Set(),       // main conversation IDs selected on right (remote -> local)
+  lanPushChildSelected: new Set(),  // child IDs (SubAgent or /btw) selected on left
+  lanPullChildSelected: new Set(),  // child IDs (SubAgent or /btw) selected on right
   // Rollback modal
   pendingRollbackPreview: null,
 };
@@ -213,7 +235,52 @@ function getChildSummary(c) {
   return { total, subagentCount: sub, sideQCount: sq, tooltip: parts.join("，") };
 }
 
-function buildForkTreeRows(items, getId, getForkParentId, getTime, allTitleMap = null) {
+function compareBySort(a, b, sortBy, getters) {
+  if (sortBy === "created") {
+    return String(getters.created(b) || "").localeCompare(String(getters.created(a) || ""));
+  }
+  if (sortBy === "title") {
+    return String(getters.title(a) || "").localeCompare(String(getters.title(b) || ""), "zh-CN");
+  }
+  if (sortBy === "steps") {
+    const diff = Number(getters.steps(b) || 0) - Number(getters.steps(a) || 0);
+    if (diff !== 0) return diff;
+  }
+  if (sortBy === "size") {
+    const diff = Number(getters.size(b) || 0) - Number(getters.size(a) || 0);
+    if (diff !== 0) return diff;
+  }
+  return String(getters.updated(b) || "").localeCompare(String(getters.updated(a) || ""));
+}
+
+const CONV_SORT_GETTERS = {
+  updated: (c) => c.last_modified_time || "",
+  created: (c) => c.created_time || c.last_modified_time || "",
+  title: (c) => c.title || "",
+  steps: (c) => Number(c.step_count || 0),
+  size: (c) => Number(c.db_size || 0) + Number(c.brain_size || 0),
+};
+
+const LAN_DIFF_SORT_GETTERS = {
+  updated: (x) => x.sort_time || x.local?.last_modified_time || x.remote?.last_modified_time || "",
+  created: (x) => x.created_time || x.sort_time || "",
+  title: (x) => x.title || "",
+  steps: (x) => Math.max(Number(x.local?.step_count || 0), Number(x.remote?.step_count || 0)),
+  size: (x) =>
+    Math.max(
+      Number(x.local?.db_size || 0) + Number(x.local?.brain_size || 0),
+      Number(x.remote?.db_size || 0) + Number(x.remote?.brain_size || 0)
+    ),
+};
+
+function buildForkTreeRows(
+  items,
+  getId,
+  getForkParentId,
+  getTime,
+  allTitleMap = null,
+  rootComparator = null
+) {
   const byId = new Map();
   for (const it of items) {
     byId.set(getId(it), it);
@@ -232,8 +299,11 @@ function buildForkTreeRows(items, getId, getForkParentId, getTime, allTitleMap =
     }
   }
 
-  // Sort roots newest-first; sort fork children chronologically (oldest fork first)
-  roots.sort((a, b) => String(getTime(b) || "").localeCompare(String(getTime(a) || "")));
+  if (rootComparator) {
+    roots.sort(rootComparator);
+  } else {
+    roots.sort((a, b) => String(getTime(b) || "").localeCompare(String(getTime(a) || "")));
+  }
   for (const arr of childrenMap.values()) {
     arr.sort((a, b) => String(getTime(a) || "").localeCompare(String(getTime(b) || "")));
   }
@@ -289,7 +359,7 @@ function renderForkPrefixHtml(treeMeta) {
   return `<span class="fork-prefix" title="Fork 分支对话">${esc(prefix)}</span>`;
 }
 
-function groupConversationsByWorkspace(convs) {
+function groupConversationsByWorkspace(convs, sortBy = "updated") {
   const groups = new Map();
   for (const c of convs) {
     const key = c.project_id || c.local_path || "__unbound__";
@@ -301,13 +371,160 @@ function groupConversationsByWorkspace(convs) {
         local_path: c.local_path || "",
         items: [],
         totalSize: 0,
+        totalSteps: 0,
+        maxUpdated: "",
+        maxCreated: "",
       });
     }
     const g = groups.get(key);
     g.items.push(c);
     g.totalSize += (c.db_size || 0) + (c.brain_size || 0);
+    g.totalSteps += Number(c.step_count || 0);
+    const u = c.last_modified_time || "";
+    const cr = c.created_time || u;
+    if (u > g.maxUpdated) g.maxUpdated = u;
+    if (cr > g.maxCreated) g.maxCreated = cr;
   }
-  return [...groups.values()].sort((a, b) => a.project_name.localeCompare(b.project_name));
+
+  const list = [...groups.values()];
+  for (const g of list) {
+    g.items.sort((a, b) => compareBySort(a, b, sortBy, CONV_SORT_GETTERS));
+  }
+  list.sort((a, b) => {
+    if (sortBy === "title") return a.project_name.localeCompare(b.project_name, "zh-CN");
+    if (sortBy === "created") return b.maxCreated.localeCompare(a.maxCreated);
+    if (sortBy === "steps") return b.totalSteps - a.totalSteps || b.maxUpdated.localeCompare(a.maxUpdated);
+    if (sortBy === "size") return b.totalSize - a.totalSize || b.maxUpdated.localeCompare(a.maxUpdated);
+    return b.maxUpdated.localeCompare(a.maxUpdated);
+  });
+  return list;
+}
+
+// ---------- Shared Antigravity-style View Options Popover ----------
+function updateViewSummary(scope) {
+  const opts = state.viewOpts[scope];
+  const el = document.getElementById(`${scope}ViewSummary`);
+  if (!el || !opts) return;
+  const gShort = VIEW_GROUP_OPTIONS.find((x) => x.value === opts.groupBy)?.short || opts.groupBy;
+  const sShort = VIEW_SORT_OPTIONS.find((x) => x.value === opts.sortBy)?.short || opts.sortBy;
+  const extras = [];
+  if (opts.forkTree) extras.push("分支树");
+  if (!opts.showArchived) extras.push("隐藏归档");
+  el.textContent = [gShort, sShort, ...extras].join(" · ");
+}
+
+function renderViewMenu(scope) {
+  const opts = state.viewOpts[scope];
+  const pop = document.getElementById(`${scope}ViewPopover`);
+  if (!pop || !opts) return;
+
+  const groupHtml = VIEW_GROUP_OPTIONS.map((o) => {
+    const active = opts.groupBy === o.value;
+    return `
+      <button type="button" class="view-menu-option ${active ? "active" : ""}" data-vm-group="${o.value}">
+        <span>${esc(o.label)}</span>
+        <span class="view-menu-check">${active ? "✓" : ""}</span>
+      </button>
+    `;
+  }).join("");
+
+  const sortHtml = VIEW_SORT_OPTIONS.map((o) => {
+    const active = opts.sortBy === o.value;
+    return `
+      <button type="button" class="view-menu-option ${active ? "active" : ""}" data-vm-sort="${o.value}">
+        <span>${esc(o.label)}</span>
+        <span class="view-menu-check">${active ? "✓" : ""}</span>
+      </button>
+    `;
+  }).join("");
+
+  pop.innerHTML = `
+    <div class="view-menu-section">
+      <div class="view-menu-heading">分组方式</div>
+      ${groupHtml}
+    </div>
+    <div class="view-menu-section">
+      <div class="view-menu-heading">排序方式</div>
+      ${sortHtml}
+    </div>
+    <div class="view-menu-section">
+      <div class="view-menu-heading">显示设置</div>
+      <label class="view-menu-checkbox">
+        <input type="checkbox" data-vm-toggle="forkTree" ${opts.forkTree ? "checked" : ""} />
+        <span>以 Fork 分支树显示</span>
+      </label>
+      <label class="view-menu-checkbox">
+        <input type="checkbox" data-vm-toggle="showArchived" ${opts.showArchived ? "checked" : ""} />
+        <span>显示归档项目</span>
+      </label>
+    </div>
+  `;
+
+  const applyChange = () => {
+    updateViewSummary(scope);
+    renderViewMenu(scope);
+    if (scope === "move") renderMoveView();
+    else if (scope === "sess") renderSessionList();
+    else if (scope === "lan") renderLanDualView();
+  };
+
+  pop.querySelectorAll("[data-vm-group]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      opts.groupBy = btn.dataset.vmGroup;
+      applyChange();
+    });
+  });
+
+  pop.querySelectorAll("[data-vm-sort]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      opts.sortBy = btn.dataset.vmSort;
+      applyChange();
+    });
+  });
+
+  pop.querySelectorAll("[data-vm-toggle]").forEach((cb) => {
+    cb.addEventListener("change", (e) => {
+      e.stopPropagation();
+      opts[cb.dataset.vmToggle] = cb.checked;
+      applyChange();
+    });
+  });
+}
+
+function closeAllViewMenus(exceptScope = null) {
+  for (const sc of ["move", "sess", "lan"]) {
+    if (sc === exceptScope) continue;
+    document.getElementById(`${sc}ViewPopover`)?.classList.add("hidden");
+  }
+}
+
+function initViewMenus() {
+  for (const sc of ["move", "sess", "lan"]) {
+    updateViewSummary(sc);
+    renderViewMenu(sc);
+  }
+  document.querySelectorAll(".btn-view-trigger").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const sc = btn.dataset.viewScope;
+      const pop = document.getElementById(`${sc}ViewPopover`);
+      const willOpen = pop.classList.contains("hidden");
+      closeAllViewMenus();
+      if (willOpen) {
+        renderViewMenu(sc);
+        pop.classList.remove("hidden");
+      }
+    });
+  });
+  document.querySelectorAll(".view-menu-popover").forEach((pop) => {
+    pop.addEventListener("click", (e) => e.stopPropagation());
+  });
+  document.addEventListener("click", () => closeAllViewMenus());
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeAllViewMenus();
+  });
 }
 
 // ---------- Load & Render Local Status ----------
@@ -413,18 +630,22 @@ function renderProjectSelectors(projects) {
   sessFilterSel.value = prevSess;
 }
 
-// ---------- Tab 1: Workspace Move (Flat, Grouped & Fork Tree + Smart Button) ----------
+// ---------- Tab 1: Workspace Move (Unified View Options + Smart Button) ----------
 function getFilteredMoveConvs() {
+  const opts = state.viewOpts.move;
   const convs = (state.status?.conversations || []).filter(isMainConversation);
   const projId = document.getElementById("moveFilterProject").value;
   const q = document.getElementById("moveSearch").value.trim().toLowerCase();
-  return convs.filter((c) => {
+  const filtered = convs.filter((c) => {
+    if (!opts.showArchived && c.archived) return false;
     if (projId && c.project_id !== projId) return false;
     if (q && !c.title.toLowerCase().includes(q) && !c.conversation_id.toLowerCase().includes(q)) {
       return false;
     }
     return true;
   });
+  filtered.sort((a, b) => compareBySort(a, b, opts.sortBy, CONV_SORT_GETTERS));
+  return filtered;
 }
 
 function buildMoveRowHtml(c, showWorkspaceCol, treeMeta = null) {
@@ -495,26 +716,29 @@ function syncGroupCheckboxes() {
 }
 
 function renderMoveView() {
+  const opts = state.viewOpts.move;
   const list = getFilteredMoveConvs();
   const flatWrap = document.getElementById("moveFlatWrap");
   const groupedWrap = document.getElementById("moveGroupedWrap");
+  const titleMap = new Map(
+    (state.status?.conversations || []).map((x) => [x.conversation_id, x.title])
+  );
+  const rootCmp = (a, b) => compareBySort(a, b, opts.sortBy, CONV_SORT_GETTERS);
 
-  if (state.moveViewMode === "flat" || state.moveViewMode === "fork") {
+  if (opts.groupBy === "none") {
     flatWrap.classList.remove("hidden");
     groupedWrap.classList.add("hidden");
     const tbody = document.getElementById("moveTableBody");
     if (!list.length) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">没有匹配的本地对话</td></tr>`;
-    } else if (state.moveViewMode === "fork") {
-      const titleMap = new Map(
-        (state.status?.conversations || []).map((x) => [x.conversation_id, x.title])
-      );
+    } else if (opts.forkTree) {
       const treeRows = buildForkTreeRows(
         list,
         (c) => c.conversation_id,
         (c) => c.fork_parent_id,
         (c) => c.last_modified_time,
-        titleMap
+        titleMap,
+        rootCmp
       );
       tbody.innerHTML = treeRows.map((row) => buildMoveRowHtml(row.item, true, row)).join("");
     } else {
@@ -524,7 +748,7 @@ function renderMoveView() {
   } else {
     flatWrap.classList.add("hidden");
     groupedWrap.classList.remove("hidden");
-    const groups = groupConversationsByWorkspace(list);
+    const groups = groupConversationsByWorkspace(list, opts.sortBy);
     if (!groups.length) {
       groupedWrap.innerHTML = `<div class="card empty-cell">没有匹配的本地对话</div>`;
     } else {
@@ -532,6 +756,22 @@ function renderMoveView() {
         .map((g) => {
           const collapsed = state.moveCollapsedGroups.has(g.key);
           const idsAttr = g.items.map((x) => x.conversation_id).join(",");
+          let innerRows = "";
+          if (!collapsed) {
+            if (opts.forkTree) {
+              const treeRows = buildForkTreeRows(
+                g.items,
+                (c) => c.conversation_id,
+                (c) => c.fork_parent_id,
+                (c) => c.last_modified_time,
+                titleMap,
+                rootCmp
+              );
+              innerRows = treeRows.map((row) => buildMoveRowHtml(row.item, false, row)).join("");
+            } else {
+              innerRows = g.items.map((c) => buildMoveRowHtml(c, false, null)).join("");
+            }
+          }
           const rowsHtml = collapsed
             ? ""
             : `
@@ -547,7 +787,7 @@ function renderMoveView() {
                       <th class="col-action">浏览</th>
                     </tr>
                   </thead>
-                  <tbody>${g.items.map((c) => buildMoveRowHtml(c, false)).join("")}</tbody>
+                  <tbody>${innerRows}</tbody>
                 </table>
               </div>
             `;
@@ -643,11 +883,13 @@ function updateMoveButtons() {
 
 // ---------- Tab 2: CC Switch-style Session Browser ----------
 function getFilteredSessions() {
+  const opts = state.viewOpts.sess;
   const all = (state.status?.conversations || []).filter(isMainConversation);
   const projId = document.getElementById("sessFilterProject").value;
   const q = document.getElementById("sessSearch").value.trim().toLowerCase();
 
-  return all.filter((c) => {
+  const filtered = all.filter((c) => {
+    if (!opts.showArchived && c.archived) return false;
     if (projId && c.project_id !== projId) return false;
     if (!q) return true;
     if (state.sessFtsMap && state.sessFtsMap.has(c.conversation_id)) return true;
@@ -664,6 +906,8 @@ function getFilteredSessions() {
         (ch.conversation_id || "").toLowerCase().includes(q)
     );
   });
+  filtered.sort((a, b) => compareBySort(a, b, opts.sortBy, CONV_SORT_GETTERS));
+  return filtered;
 }
 
 function buildSessItemHtml(c, treeMeta = null) {
@@ -733,11 +977,12 @@ function buildSessItemHtml(c, treeMeta = null) {
 }
 
 function renderSessionList() {
+  const opts = state.viewOpts.sess;
   const list = getFilteredSessions();
   const wrap = document.getElementById("sessListWrap");
   const q = document.getElementById("sessSearch").value.trim();
   document.getElementById("sessCountBar").textContent = q
-    ? `匹配 ${list.length} 条会话（含 FTS5 全文检索）`
+    ? `匹配 ${list.length} 条会话（含 FTS5）`
     : `共 ${list.length} 条会话`;
 
   if (!list.length) {
@@ -745,22 +990,30 @@ function renderSessionList() {
     return;
   }
 
-  if (state.sessViewMode === "flat") {
-    wrap.innerHTML = list.map((c) => buildSessItemHtml(c, null)).join("");
-  } else if (state.sessViewMode === "fork") {
-    const titleMap = new Map(
-      (state.status?.conversations || []).map((x) => [x.conversation_id, x.title])
-    );
-    const treeRows = buildForkTreeRows(
-      list,
-      (c) => c.conversation_id,
-      (c) => c.fork_parent_id,
-      (c) => c.last_modified_time,
-      titleMap
-    );
-    wrap.innerHTML = treeRows.map((row) => buildSessItemHtml(row.item, row)).join("");
+  const titleMap = new Map(
+    (state.status?.conversations || []).map((x) => [x.conversation_id, x.title])
+  );
+  const rootCmp = (a, b) => compareBySort(a, b, opts.sortBy, CONV_SORT_GETTERS);
+
+  const renderItems = (items) => {
+    if (opts.forkTree) {
+      const treeRows = buildForkTreeRows(
+        items,
+        (c) => c.conversation_id,
+        (c) => c.fork_parent_id,
+        (c) => c.last_modified_time,
+        titleMap,
+        rootCmp
+      );
+      return treeRows.map((row) => buildSessItemHtml(row.item, row)).join("");
+    }
+    return items.map((c) => buildSessItemHtml(c, null)).join("");
+  };
+
+  if (opts.groupBy === "none") {
+    wrap.innerHTML = renderItems(list);
   } else {
-    const groups = groupConversationsByWorkspace(list);
+    const groups = groupConversationsByWorkspace(list, opts.sortBy);
     wrap.innerHTML = groups
       .map((g) => {
         const collapsed = state.sessCollapsedGroups.has(g.key);
@@ -770,7 +1023,7 @@ function renderSessionList() {
               <span>${collapsed ? "▸" : "▾"} ${esc(g.project_name)}</span>
               <span class="muted">${g.items.length}</span>
             </div>
-            ${collapsed ? "" : g.items.map((c) => buildSessItemHtml(c, null)).join("")}
+            ${collapsed ? "" : renderItems(g.items)}
           </div>
         `;
       })
@@ -1238,6 +1491,9 @@ async function connectLanPeer() {
     state.lanDiff = res.diff || [];
     state.lanPushSelected.clear();
     state.lanPullSelected.clear();
+    state.lanPushChildSelected.clear();
+    state.lanPullChildSelected.clear();
+    state.lanExpandedChildren.clear();
     renderLanPeerStatus();
     renderLanDualView();
     document.getElementById("lanDiffSection").classList.remove("hidden");
@@ -1292,20 +1548,36 @@ function renderLanPeerStatus() {
   }
 }
 
+function matchesLanStatusFilter(status, filter) {
+  if (filter === "all") return true;
+  if (filter === "newer") return status === "local_newer" || status === "remote_newer";
+  return status === filter;
+}
+
 function getFilteredLanDiff() {
+  const opts = state.viewOpts.lan;
   const q = document.getElementById("lanSearch").value.trim().toLowerCase();
   return state.lanDiff.filter((item) => {
-    if (state.lanFilter === "newer") {
-      if (item.status !== "local_newer" && item.status !== "remote_newer") return false;
-    } else if (state.lanFilter !== "all" && item.status !== state.lanFilter) {
-      return false;
+    if (!opts.showArchived && item.archived) return false;
+    if (state.lanFilter === "synced") {
+      if (item.status !== "synced" || item.children_has_diff) return false;
+    } else if (state.lanFilter !== "all") {
+      const mainMatch = matchesLanStatusFilter(item.status, state.lanFilter);
+      const childMatch = (item.children_diff || []).some((ch) =>
+        matchesLanStatusFilter(ch.status, state.lanFilter)
+      );
+      if (!mainMatch && !childMatch) return false;
     }
     if (q) {
+      const childHay = (item.children_diff || [])
+        .map((ch) => `${ch.title || ""} ${ch.conversation_id || ""}`)
+        .join(" ");
       const hay = [
         item.title || "",
         item.conversation_id || "",
         item.project_name || "",
         item.local_path || "",
+        childHay,
       ]
         .join(" ")
         .toLowerCase();
@@ -1315,7 +1587,38 @@ function getFilteredLanDiff() {
   });
 }
 
-function buildLanSideCardHtml(conv, side, itemStatus, treeMeta = null) {
+function isLanParentReadyOnTarget(parentItem, direction) {
+  if (!parentItem) return false;
+  if (direction === "push") {
+    return Boolean(parentItem.remote) || state.lanPushSelected.has(parentItem.conversation_id);
+  }
+  return Boolean(parentItem.local) || state.lanPullSelected.has(parentItem.conversation_id);
+}
+
+function setLanParentSelection(parentItem, direction, checked) {
+  if (!parentItem) return;
+  const isPush = direction === "push";
+  const mainSet = isPush ? state.lanPushSelected : state.lanPullSelected;
+  const childSet = isPush ? state.lanPushChildSelected : state.lanPullChildSelected;
+  const sideKey = isPush ? "local" : "remote";
+  const cid = parentItem.conversation_id;
+
+  if (checked) {
+    if (!parentItem[sideKey]) return;
+    mainSet.add(cid);
+    // Default select-all for all children present on this side
+    for (const ch of parentItem.children_diff || []) {
+      if (ch[sideKey]) childSet.add(ch.conversation_id);
+    }
+  } else {
+    mainSet.delete(cid);
+    for (const ch of parentItem.children_diff || []) {
+      childSet.delete(ch.conversation_id);
+    }
+  }
+}
+
+function buildLanSideCardHtml(conv, side, item, treeMeta = null) {
   if (!conv) {
     return `<div class="lan-empty-slot">${side === "local" ? "本端无此对话" : "对端无此对话"}</div>`;
   }
@@ -1324,7 +1627,6 @@ function buildLanSideCardHtml(conv, side, itemStatus, treeMeta = null) {
   const selected = isPush ? state.lanPushSelected.has(cid) : state.lanPullSelected.has(cid);
   const cbClass = isPush ? "lan-push-cb" : "lan-pull-cb";
   const cardSelClass = selected ? (isPush ? "selected-push" : "selected") : "";
-  const childSum = getChildSummary(conv);
   const prefixHtml = renderForkPrefixHtml(treeMeta);
   const forkChip =
     treeMeta && treeMeta.depth > 0
@@ -1334,17 +1636,27 @@ function buildLanSideCardHtml(conv, side, itemStatus, treeMeta = null) {
       : !treeMeta && conv.fork_parent_id
       ? `<span class="tag-fork">⑂</span>`
       : "";
-  const childTag =
-    childSum.total > 0
-      ? `<span class="tag-mini" title="${esc(childSum.tooltip)}">+${childSum.total} 子对话</span>`
-      : "";
+  const archivedTag = conv.archived ? `<span class="tag-mini">归档</span>` : "";
+
+  const childrenDiff = item.children_diff || [];
+  const sideChildCount = childrenDiff.filter((ch) => Boolean(isPush ? ch.local : ch.remote)).length;
+  const totalChildDiffs = childrenDiff.length;
+  const expanded = state.lanExpandedChildren.has(cid);
+  let childToggleHtml = "";
+  if (totalChildDiffs > 0) {
+    const diffCount = Number(item.children_diff_count || 0);
+    const diffBadge = diffCount > 0 ? ` · ${diffCount}差异` : "";
+    const label = sideChildCount > 0 ? `+${sideChildCount} 子对话${diffBadge}` : `对端+${totalChildDiffs}子对话`;
+    childToggleHtml = `<button type="button" class="lan-children-toggle ${diffCount > 0 ? "has-diff" : ""}" data-parent-id="${esc(cid)}" title="点击展开/折叠双端子对话对比">${esc(label)} ${expanded ? "▾" : "▸"}</button>`;
+  }
+
   const sizeVal = (conv.db_size || 0) + (conv.brain_size || 0);
 
   return `
     <label class="lan-conv-card ${cardSelClass}">
       <input type="checkbox" class="${cbClass}" data-id="${esc(cid)}" ${selected ? "checked" : ""} />
       <div class="lan-conv-body">
-        <div class="lan-conv-title">${prefixHtml}${esc(conv.title || "(无标题对话)")}${forkChip}${childTag}</div>
+        <div class="lan-conv-title">${prefixHtml}${esc(conv.title || "(无标题对话)")}${archivedTag}${forkChip}${childToggleHtml}</div>
         <div class="lan-conv-meta">
           <span>${conv.step_count || 0} 步 · ${fmtSize(sizeVal)} · <code>${esc(cid.slice(0, 8))}</code></span>
           <span>${fmtTime(conv.last_modified_time)}</span>
@@ -1354,37 +1666,103 @@ function buildLanSideCardHtml(conv, side, itemStatus, treeMeta = null) {
   `;
 }
 
-function buildLanPairRowHtml(item, treeMeta = null) {
-  const leftHtml = buildLanSideCardHtml(item.local, "local", item.status, treeMeta);
-  const rightHtml = buildLanSideCardHtml(item.remote, "remote", item.status, treeMeta);
-  const statusLabel = DIFF_LABELS[item.status] || item.status;
+function buildLanChildSideCardHtml(chConv, side, chItem, parentItem) {
+  if (!chConv) {
+    return `<div class="lan-empty-slot">${side === "local" ? "本端无此子对话" : "对端无此子对话"}</div>`;
+  }
+  const chId = chItem.conversation_id;
+  const isPush = side === "local";
+  const direction = isPush ? "push" : "pull";
+  const parentReady = isLanParentReadyOnTarget(parentItem, direction);
+  const childSet = isPush ? state.lanPushChildSelected : state.lanPullChildSelected;
+  const selected = parentReady && childSet.has(chId);
+  const cbClass = isPush ? "lan-push-child-cb" : "lan-pull-child-cb";
+  const cardSelClass = selected ? (isPush ? "selected-push" : "selected") : "";
+  const disabledClass = parentReady ? "" : "disabled-card";
+  const disabledAttr = parentReady ? "" : "disabled";
+  const titleTip = parentReady
+    ? "点击勾选/取消同步此子对话"
+    : "目标端尚无主对话，请先勾选或同步主对话后再选择子对话";
+  const isBtw = chItem.child_type === "side_question";
+  const typeBadge = isBtw
+    ? `<span class="tag-btw">侧边提问</span>`
+    : `<span class="tag-subagent">SubAgent</span>`;
+  const sizeVal = (chConv.db_size || 0) + (chConv.brain_size || 0);
+
   return `
+    <label class="lan-conv-card lan-child-card ${cardSelClass} ${disabledClass}" title="${esc(titleTip)}">
+      <input type="checkbox" class="${cbClass}" data-id="${esc(chId)}" data-parent-id="${esc(parentItem.conversation_id)}" ${selected ? "checked" : ""} ${disabledAttr} />
+      <div class="lan-conv-body">
+        <div class="lan-conv-title">${typeBadge}<span>${esc(chConv.title || chId.slice(0, 8))}</span></div>
+        <div class="lan-conv-meta">
+          <span>${chConv.step_count || 0} 步 · ${fmtSize(sizeVal)} · <code>${esc(chId.slice(0, 8))}</code></span>
+          <span>${fmtTime(chConv.last_modified_time)}</span>
+        </div>
+      </div>
+    </label>
+  `;
+}
+
+function buildLanPairRowHtml(item, treeMeta = null) {
+  const leftHtml = buildLanSideCardHtml(item.local, "local", item, treeMeta);
+  const rightHtml = buildLanSideCardHtml(item.remote, "remote", item, treeMeta);
+  const statusLabel = DIFF_LABELS[item.status] || item.status;
+  const childrenDiff = item.children_diff || [];
+  const expanded = state.lanExpandedChildren.has(item.conversation_id);
+  const midChildBtn =
+    childrenDiff.length > 0
+      ? `<button type="button" class="lan-mid-child-btn lan-children-toggle ${item.children_has_diff ? "has-diff" : ""}" data-parent-id="${esc(item.conversation_id)}">${expanded ? "▾" : "▸"} ${childrenDiff.length}子${item.children_diff_count ? `/${item.children_diff_count}异` : ""}</button>`
+      : "";
+
+  let html = `
     <div class="lan-pair-row">
       <div class="lan-cell">${leftHtml}</div>
       <div class="lan-cell-mid">
         <span class="diff-badge diff-${esc(item.status)}">${esc(statusLabel)}</span>
+        ${midChildBtn}
       </div>
       <div class="lan-cell">${rightHtml}</div>
     </div>
   `;
+
+  if (expanded && childrenDiff.length > 0) {
+    html += childrenDiff
+      .map((ch) => {
+        const cLeft = buildLanChildSideCardHtml(ch.local, "local", ch, item);
+        const cRight = buildLanChildSideCardHtml(ch.remote, "remote", ch, item);
+        const cStatus = DIFF_LABELS[ch.status] || ch.status;
+        return `
+          <div class="lan-pair-row lan-child-row">
+            <div class="lan-cell">${cLeft}</div>
+            <div class="lan-cell-mid">
+              <span class="diff-badge diff-${esc(ch.status)}">${esc(cStatus)}</span>
+            </div>
+            <div class="lan-cell">${cRight}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+  return html;
 }
 
-function sortLanPairedFirst(items) {
+function sortLanItems(items, sortBy, preferPaired = true) {
   const rank = (it) => {
-    if (it.local && it.remote) return 0; // paired rows first!
+    if (it.local && it.remote) return 0;
     if (it.local) return 1;
     return 2;
   };
   return [...items].sort((a, b) => {
-    const r = rank(a) - rank(b);
-    if (r !== 0) return r;
-    const ta = a.local?.last_modified_time || a.remote?.last_modified_time || "";
-    const tb = b.local?.last_modified_time || b.remote?.last_modified_time || "";
-    return tb.localeCompare(ta);
+    if (preferPaired) {
+      const r = rank(a) - rank(b);
+      if (r !== 0) return r;
+    }
+    return compareBySort(a, b, sortBy, LAN_DIFF_SORT_GETTERS);
   });
 }
 
 function renderLanDualView() {
+  const opts = state.viewOpts.lan;
   const list = getFilteredLanDiff();
   const body = document.getElementById("lanDualBody");
   const localCount = list.filter((x) => Boolean(x.local)).length;
@@ -1402,21 +1780,36 @@ function renderLanDualView() {
     return;
   }
 
-  if (state.lanViewMode === "flat") {
-    const ordered = sortLanPairedFirst(list);
-    body.innerHTML = `<div class="lan-ws-group">${ordered.map((it) => buildLanPairRowHtml(it, null)).join("")}</div>`;
-  } else if (state.lanViewMode === "fork") {
-    const titleMap = new Map(state.lanDiff.map((x) => [x.conversation_id, x.title]));
-    const treeRows = buildForkTreeRows(
-      list,
-      (x) => x.conversation_id,
-      (x) => x.fork_parent_id || x.local?.fork_parent_id || x.remote?.fork_parent_id || "",
-      (x) => x.local?.last_modified_time || x.remote?.last_modified_time || "",
-      titleMap
-    );
-    body.innerHTML = `<div class="lan-ws-group">${treeRows.map((row) => buildLanPairRowHtml(row.item, row)).join("")}</div>`;
+  const byId = new Map(state.lanDiff.map((x) => [x.conversation_id, x]));
+  const titleMap = new Map(state.lanDiff.map((x) => [x.conversation_id, x.title]));
+  const rootCmp = (a, b) => {
+    const rank = (it) => (it.local && it.remote ? 0 : it.local ? 1 : 2);
+    const r = rank(a) - rank(b);
+    if (r !== 0) return r;
+    return compareBySort(a, b, opts.sortBy, LAN_DIFF_SORT_GETTERS);
+  };
+
+  const renderRows = (items) => {
+    if (opts.forkTree) {
+      const treeRows = buildForkTreeRows(
+        items,
+        (x) => x.conversation_id,
+        (x) => x.fork_parent_id || x.local?.fork_parent_id || x.remote?.fork_parent_id || "",
+        (x) => x.sort_time || x.local?.last_modified_time || x.remote?.last_modified_time || "",
+        titleMap,
+        rootCmp
+      );
+      return treeRows.map((row) => buildLanPairRowHtml(row.item, row)).join("");
+    }
+    return sortLanItems(items, opts.sortBy, true)
+      .map((it) => buildLanPairRowHtml(it, null))
+      .join("");
+  };
+
+  if (opts.groupBy === "none") {
+    body.innerHTML = `<div class="lan-ws-group">${renderRows(list)}</div>`;
   } else {
-    // Workspace-grouped dual-pane view: shared workspaces first, paired conversations aligned on same row
+    // Workspace-grouped dual-pane view: shared workspaces first, linked with sortBy within each tier
     const localProjKeys = new Set(
       (state.lanLocalProjects || []).map((p) => String(p.path_key || p.local_path || "").toLowerCase()).filter(Boolean)
     );
@@ -1435,12 +1828,22 @@ function renderLanDualView() {
           items: [],
           localIds: [],
           remoteIds: [],
+          maxUpdated: "",
+          maxCreated: "",
+          totalSteps: 0,
+          totalSize: 0,
         });
       }
       const g = groupMap.get(pkey);
       g.items.push(item);
       if (item.local) g.localIds.push(item.conversation_id);
       if (item.remote) g.remoteIds.push(item.conversation_id);
+      const u = LAN_DIFF_SORT_GETTERS.updated(item);
+      const cr = LAN_DIFF_SORT_GETTERS.created(item);
+      if (u > g.maxUpdated) g.maxUpdated = u;
+      if (cr > g.maxCreated) g.maxCreated = cr;
+      g.totalSteps += LAN_DIFF_SORT_GETTERS.steps(item);
+      g.totalSize += LAN_DIFF_SORT_GETTERS.size(item);
     }
 
     const groups = [...groupMap.values()].map((g) => {
@@ -1452,7 +1855,11 @@ function renderLanDualView() {
 
     groups.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
-      return a.project_name.localeCompare(b.project_name);
+      if (opts.sortBy === "title") return a.project_name.localeCompare(b.project_name, "zh-CN");
+      if (opts.sortBy === "created") return b.maxCreated.localeCompare(a.maxCreated);
+      if (opts.sortBy === "steps") return b.totalSteps - a.totalSteps || b.maxUpdated.localeCompare(a.maxUpdated);
+      if (opts.sortBy === "size") return b.totalSize - a.totalSize || b.maxUpdated.localeCompare(a.maxUpdated);
+      return b.maxUpdated.localeCompare(a.maxUpdated);
     });
 
     body.innerHTML = groups
@@ -1465,13 +1872,12 @@ function renderLanDualView() {
             ? `<span class="lan-ws-badge-local">仅本端</span>`
             : `<span class="lan-ws-badge-remote">仅对端</span>`;
         const localGrpCb = g.localIds.length
-          ? `<input type="checkbox" class="lan-grp-push-cb" data-ids="${esc(g.localIds.join(","))}" title="全选此工作区本端对话" />`
+          ? `<input type="checkbox" class="lan-grp-push-cb" data-ids="${esc(g.localIds.join(","))}" title="全选此工作区本端对话及子对话" />`
           : "";
         const remoteGrpCb = g.remoteIds.length
-          ? `<input type="checkbox" class="lan-grp-pull-cb" data-ids="${esc(g.remoteIds.join(","))}" title="全选此工作区对端对话" />`
+          ? `<input type="checkbox" class="lan-grp-pull-cb" data-ids="${esc(g.remoteIds.join(","))}" title="全选此工作区对端对话及子对话" />`
           : "";
-        const orderedItems = sortLanPairedFirst(g.items);
-        const rowsHtml = collapsed ? "" : orderedItems.map((it) => buildLanPairRowHtml(it, null)).join("");
+        const rowsHtml = collapsed ? "" : renderRows(g.items);
 
         return `
           <div class="lan-ws-group">
@@ -1509,10 +1915,7 @@ function renderLanDualView() {
     body.querySelectorAll(".lan-grp-push-cb").forEach((gcb) => {
       gcb.addEventListener("change", (e) => {
         const ids = (e.target.dataset.ids || "").split(",").filter(Boolean);
-        ids.forEach((id) => {
-          if (e.target.checked) state.lanPushSelected.add(id);
-          else state.lanPushSelected.delete(id);
-        });
+        ids.forEach((id) => setLanParentSelection(byId.get(id), "push", e.target.checked));
         renderLanDualView();
       });
     });
@@ -1520,33 +1923,58 @@ function renderLanDualView() {
     body.querySelectorAll(".lan-grp-pull-cb").forEach((gcb) => {
       gcb.addEventListener("change", (e) => {
         const ids = (e.target.dataset.ids || "").split(",").filter(Boolean);
-        ids.forEach((id) => {
-          if (e.target.checked) state.lanPullSelected.add(id);
-          else state.lanPullSelected.delete(id);
-        });
+        ids.forEach((id) => setLanParentSelection(byId.get(id), "pull", e.target.checked));
         renderLanDualView();
       });
     });
   }
 
+  // Expand / collapse children in lockstep across both columns
+  body.querySelectorAll(".lan-children-toggle").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const pid = btn.dataset.parentId;
+      if (state.lanExpandedChildren.has(pid)) state.lanExpandedChildren.delete(pid);
+      else state.lanExpandedChildren.add(pid);
+      renderLanDualView();
+    });
+  });
+
+  // Main conversation checkboxes (auto-select / lock children)
   body.querySelectorAll(".lan-push-cb").forEach((cb) => {
     cb.addEventListener("change", (e) => {
       const id = e.target.dataset.id;
-      if (e.target.checked) state.lanPushSelected.add(id);
-      else state.lanPushSelected.delete(id);
-      e.target.closest(".lan-conv-card")?.classList.toggle("selected-push", e.target.checked);
-      syncLanHeaderCheckboxes(list);
-      updateLanButtons();
+      setLanParentSelection(byId.get(id), "push", e.target.checked);
+      renderLanDualView();
     });
   });
 
   body.querySelectorAll(".lan-pull-cb").forEach((cb) => {
     cb.addEventListener("change", (e) => {
       const id = e.target.dataset.id;
-      if (e.target.checked) state.lanPullSelected.add(id);
-      else state.lanPullSelected.delete(id);
+      setLanParentSelection(byId.get(id), "pull", e.target.checked);
+      renderLanDualView();
+    });
+  });
+
+  // Individual child checkboxes (SubAgent & /btw side-questions)
+  body.querySelectorAll(".lan-push-child-cb").forEach((cb) => {
+    cb.addEventListener("change", (e) => {
+      const cid = e.target.dataset.id;
+      if (e.target.checked) state.lanPushChildSelected.add(cid);
+      else state.lanPushChildSelected.delete(cid);
+      e.target.closest(".lan-conv-card")?.classList.toggle("selected-push", e.target.checked);
+      updateLanButtons();
+    });
+  });
+
+  body.querySelectorAll(".lan-pull-child-cb").forEach((cb) => {
+    cb.addEventListener("change", (e) => {
+      const cid = e.target.dataset.id;
+      if (e.target.checked) state.lanPullChildSelected.add(cid);
+      else state.lanPullChildSelected.delete(cid);
       e.target.closest(".lan-conv-card")?.classList.toggle("selected", e.target.checked);
-      syncLanHeaderCheckboxes(list);
       updateLanButtons();
     });
   });
@@ -1588,29 +2016,78 @@ function syncLanHeaderCheckboxes(filteredList) {
   });
 }
 
+function collectLanTransferPayload(direction) {
+  const isPush = direction === "push";
+  const mainSet = isPush ? state.lanPushSelected : state.lanPullSelected;
+  const childSet = isPush ? state.lanPushChildSelected : state.lanPullChildSelected;
+  const sideKey = isPush ? "local" : "remote";
+
+  const mainIds = [];
+  const subagentIds = [];
+  const sideQuestionIds = [];
+  let hasConflict = false;
+
+  for (const item of state.lanDiff) {
+    const cid = item.conversation_id;
+    const parentChecked = mainSet.has(cid) && Boolean(item[sideKey]);
+    if (parentChecked) {
+      mainIds.push(cid);
+      if (item.status === "conflict") hasConflict = true;
+    }
+    const parentReady = isLanParentReadyOnTarget(item, direction);
+    if (!parentReady) continue;
+
+    for (const ch of item.children_diff || []) {
+      if (!ch[sideKey] || !childSet.has(ch.conversation_id)) continue;
+      if (ch.status === "conflict") hasConflict = true;
+      if (ch.child_type === "side_question") {
+        sideQuestionIds.push(ch.conversation_id);
+      } else {
+        subagentIds.push(ch.conversation_id);
+      }
+    }
+  }
+
+  return {
+    mainIds,
+    subagentIds,
+    sideQuestionIds,
+    allSummaryIds: [...mainIds, ...subagentIds],
+    childCount: subagentIds.length + sideQuestionIds.length,
+    totalCount: mainIds.length + subagentIds.length + sideQuestionIds.length,
+    hasConflict,
+  };
+}
+
+function formatLanCountLabel(payload) {
+  if (payload.totalCount === 0) return "0";
+  if (payload.childCount > 0 && payload.mainIds.length > 0) {
+    return `${payload.mainIds.length}主+${payload.childCount}子`;
+  }
+  if (payload.childCount > 0 && payload.mainIds.length === 0) {
+    return `${payload.childCount}子`;
+  }
+  return String(payload.mainIds.length);
+}
+
 function updateLanButtons() {
-  const byId = Object.fromEntries(state.lanDiff.map((x) => [x.conversation_id, x]));
-  const canPullIds = [...state.lanPullSelected].filter((id) => Boolean(byId[id]?.remote));
-  const canPushIds = [...state.lanPushSelected].filter((id) => Boolean(byId[id]?.local));
+  const pullInfo = collectLanTransferPayload("pull");
+  const pushInfo = collectLanTransferPayload("push");
   const localBlocked = Boolean(state.status?.antigravity_running);
   const remoteBlocked = Boolean(state.lanPeer?.antigravity_running);
 
   const btnPull = document.getElementById("btnLanPull");
   const btnPush = document.getElementById("btnLanPush");
-  btnPull.disabled = !state.lanPeer || localBlocked || remoteBlocked || canPullIds.length === 0;
-  btnPush.disabled = !state.lanPeer || localBlocked || remoteBlocked || canPushIds.length === 0;
-  btnPull.textContent = `← 拉取选中到本地 (${canPullIds.length})`;
-  btnPush.textContent = `推送选中到对端 → (${canPushIds.length})`;
+  btnPull.disabled = !state.lanPeer || localBlocked || remoteBlocked || pullInfo.totalCount === 0;
+  btnPush.disabled = !state.lanPeer || localBlocked || remoteBlocked || pushInfo.totalCount === 0;
+  btnPull.textContent = `← 拉取选中到本地 (${formatLanCountLabel(pullInfo)})`;
+  btnPush.textContent = `推送选中到对端 → (${formatLanCountLabel(pushInfo)})`;
 }
 
 async function doLanTransfer(direction) {
   if (!state.lanPeer) return;
-  const byId = Object.fromEntries(state.lanDiff.map((x) => [x.conversation_id, x]));
-  const ids =
-    direction === "pull"
-      ? [...state.lanPullSelected].filter((id) => Boolean(byId[id]?.remote))
-      : [...state.lanPushSelected].filter((id) => Boolean(byId[id]?.local));
-  if (!ids.length) return;
+  const payload = collectLanTransferPayload(direction);
+  if (payload.totalCount === 0) return;
 
   const vc = state.lanVersionCheck;
   if (vc && vc.antigravity_match === false) {
@@ -1620,16 +2097,14 @@ async function doLanTransfer(direction) {
     if (!okVer) return;
   }
 
-  const hasConflict = ids.some((id) => byId[id]?.status === "conflict");
-  if (hasConflict) {
+  if (payload.hasConflict) {
     const ok = confirm(
-      `选中的对话中包含「双端冲突」项，继续${direction === "pull" ? "拉取" : "推送"}将覆盖目标端版本（操作前会自动备份快照）。确认继续吗？`
+      `选中的对话或子对话中包含「双端冲突」项，继续${direction === "pull" ? "拉取" : "推送"}将覆盖目标端版本（操作前会自动备份快照）。确认继续吗？`
     );
     if (!ok) return;
   }
 
   const autoCreate = document.getElementById("lanAutoCreateProj").checked;
-  const includeSideQuestions = document.getElementById("lanIncludeSideQuestions").checked;
   const endpoint = direction === "pull" ? "/api/lan/pull" : "/api/lan/push";
   try {
     const res = await apiJson(endpoint, {
@@ -1637,9 +2112,10 @@ async function doLanTransfer(direction) {
       body: JSON.stringify({
         host: state.lanPeer.host,
         port: state.lanPeer.port,
-        conversation_ids: ids,
+        conversation_ids: payload.allSummaryIds,
+        side_question_ids: payload.sideQuestionIds,
+        include_children: false,
         auto_create_projects: autoCreate,
-        include_side_questions: includeSideQuestions,
       }),
     });
     const sqNote = res.side_question_count ? `（含 ${res.side_question_count} 条侧边提问）` : "";
@@ -1946,15 +2422,8 @@ function initEvents() {
     }
   });
 
-  // Move tab view switch
-  document.querySelectorAll("#moveViewMode .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#moveViewMode .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.moveViewMode = btn.dataset.mode;
-      renderMoveView();
-    });
-  });
+  // Unified Antigravity-style view options menus (Move, Sessions, LAN)
+  initViewMenus();
 
   document.getElementById("moveFilterProject").addEventListener("change", renderMoveView);
   document.getElementById("moveSearch").addEventListener("input", renderMoveView);
@@ -2024,15 +2493,6 @@ function initEvents() {
   });
 
   // Session browser events
-  document.querySelectorAll("#sessViewMode .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#sessViewMode .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.sessViewMode = btn.dataset.mode;
-      renderSessionList();
-    });
-  });
-
   document.getElementById("sessFilterProject").addEventListener("change", renderSessionList);
 
   let searchTimer = null;
@@ -2110,15 +2570,6 @@ function initEvents() {
   document.getElementById("btnLanConnect").addEventListener("click", connectLanPeer);
   document.getElementById("lanSearch").addEventListener("input", renderLanDualView);
 
-  document.querySelectorAll("#lanViewMode .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#lanViewMode .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.lanViewMode = btn.dataset.mode;
-      renderLanDualView();
-    });
-  });
-
   document.querySelectorAll("#lanFilterPills .pill").forEach((pill) => {
     pill.addEventListener("click", () => {
       document.querySelectorAll("#lanFilterPills .pill").forEach((p) => p.classList.remove("active"));
@@ -2131,20 +2582,14 @@ function initEvents() {
   document.getElementById("lanLocalCheckAll").addEventListener("change", (e) => {
     getFilteredLanDiff()
       .filter((item) => Boolean(item.local))
-      .forEach((item) => {
-        if (e.target.checked) state.lanPushSelected.add(item.conversation_id);
-        else state.lanPushSelected.delete(item.conversation_id);
-      });
+      .forEach((item) => setLanParentSelection(item, "push", e.target.checked));
     renderLanDualView();
   });
 
   document.getElementById("lanRemoteCheckAll").addEventListener("change", (e) => {
     getFilteredLanDiff()
       .filter((item) => Boolean(item.remote))
-      .forEach((item) => {
-        if (e.target.checked) state.lanPullSelected.add(item.conversation_id);
-        else state.lanPullSelected.delete(item.conversation_id);
-      });
+      .forEach((item) => setLanParentSelection(item, "pull", e.target.checked));
     renderLanDualView();
   });
 

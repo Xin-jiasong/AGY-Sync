@@ -522,6 +522,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     conv_ids = body.get("conversation_ids") or []
                     include_children = bool(body.get("include_children", True))
                     include_side_questions = bool(body.get("include_side_questions", True))
+                    side_question_ids = body.get("side_question_ids")
                     with tempfile.TemporaryDirectory(prefix="agysync_lan_exp_") as td:
                         out_zip = Path(td) / "bundle.agysync.zip"
                         with app._write_lock:
@@ -531,6 +532,7 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                                 out_zip,
                                 include_children=include_children,
                                 include_side_questions=include_side_questions,
+                                side_question_ids=side_question_ids,
                                 device_name=app.device_name,
                                 skip_process_check=app.skip_process_check,
                             )
@@ -782,7 +784,9 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     conv_ids = body.get("conversation_ids") or []
                     project_overrides = body.get("project_overrides") or {}
                     auto_create = bool(body.get("auto_create_projects", True))
+                    include_children = bool(body.get("include_children", True))
                     include_side_questions = bool(body.get("include_side_questions", True))
+                    side_question_ids = body.get("side_question_ids")
                     token = app._peer_tokens.get(f"{host}:{port}")
                     if not token:
                         raise LanSyncError("尚未与该设备配对，请先点击连接并输入 6 位 PIN 码。")
@@ -794,8 +798,9 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                             token,
                             conv_ids,
                             tmp_zip,
-                            include_children=True,
+                            include_children=include_children,
                             include_side_questions=include_side_questions,
+                            side_question_ids=side_question_ids,
                         )
                         with app._write_lock:
                             res = import_bundle(
@@ -816,7 +821,9 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                     conv_ids = body.get("conversation_ids") or []
                     project_overrides = body.get("project_overrides") or {}
                     auto_create = bool(body.get("auto_create_projects", True))
+                    include_children = bool(body.get("include_children", True))
                     include_side_questions = bool(body.get("include_side_questions", True))
+                    side_question_ids = body.get("side_question_ids")
                     token = app._peer_tokens.get(f"{host}:{port}")
                     if not token:
                         raise LanSyncError("尚未与该设备配对，请先点击连接并输入 6 位 PIN 码。")
@@ -829,8 +836,9 @@ def _make_handler(app: AgySyncApp) -> type[BaseHTTPRequestHandler]:
                                 app.paths,
                                 conv_ids,
                                 tmp_zip,
-                                include_children=True,
+                                include_children=include_children,
                                 include_side_questions=include_side_questions,
+                                side_question_ids=side_question_ids,
                                 device_name=app.device_name,
                                 skip_process_check=app.skip_process_check,
                             )

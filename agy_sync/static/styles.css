@@ -1852,3 +1852,205 @@ body {
     grid-template-columns: 1fr 84px 1fr;
   }
 }
+
+/* ---------- 2026-12-11 Additions: Antigravity View Options Popover & LAN Child Rows ---------- */
+.view-menu-wrap {
+  position: relative;
+  display: inline-block;
+}
+
+.btn-view-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.view-menu-summary {
+  color: #93c5fd;
+  font-weight: 600;
+}
+
+.view-menu-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 300;
+  width: 248px;
+  background: #18202c;
+  border: 1px solid #33435a;
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  padding: 6px 0;
+  user-select: none;
+}
+
+.view-menu-right .view-menu-popover {
+  left: auto;
+  right: 0;
+}
+
+.view-menu-section {
+  padding: 6px 8px;
+}
+
+.view-menu-section + .view-menu-section {
+  border-top: 1px solid rgba(51, 67, 90, 0.75);
+}
+
+.view-menu-heading {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  padding: 2px 8px 5px;
+  letter-spacing: 0.3px;
+}
+
+.view-menu-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.view-menu-option:hover {
+  background: var(--surface-3);
+}
+
+.view-menu-option.active {
+  background: rgba(59, 130, 246, 0.16);
+  color: #bfdbfe;
+  font-weight: 600;
+}
+
+.view-menu-check {
+  color: #60a5fa;
+  font-weight: 800;
+  font-size: 12px;
+}
+
+.view-menu-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.view-menu-checkbox:hover {
+  background: var(--surface-3);
+}
+
+.sidebar-meta-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebar-view-tag {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* LAN Dual-Pane Child Rows & Diff Toggle */
+.lan-children-toggle {
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  color: #93c5fd;
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-left: 5px;
+  vertical-align: middle;
+}
+
+.lan-children-toggle:hover {
+  background: rgba(59, 130, 246, 0.26);
+  color: #fff;
+}
+
+.lan-children-toggle.has-diff {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+.lan-child-row {
+  background: rgba(15, 22, 33, 0.72);
+  border-bottom: 1px dashed rgba(42, 54, 72, 0.5);
+}
+
+.lan-child-row .lan-cell {
+  padding: 5px 10px 5px 24px;
+  position: relative;
+}
+
+.lan-child-row .lan-cell::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: rgba(59, 130, 246, 0.28);
+}
+
+.lan-child-card {
+  padding: 5px 8px;
+  background: rgba(22, 29, 40, 0.85);
+}
+
+.lan-child-card .lan-conv-title {
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lan-conv-card.disabled-card {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.lan-conv-card.disabled-card input[type="checkbox"] {
+  cursor: not-allowed;
+}
+
+.lan-mid-child-btn {
+  margin-top: 3px;
+  background: transparent;
+  border: 1px solid rgba(142, 160, 181, 0.3);
+  color: var(--muted);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.lan-mid-child-btn:hover {
+  border-color: var(--primary);
+  color: #93c5fd;
+}
+
+.lan-mid-child-btn.has-diff {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}

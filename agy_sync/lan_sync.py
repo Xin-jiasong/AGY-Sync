@@ -349,14 +349,16 @@ class LanClient:
         output_zip: Path,
         include_children: bool = True,
         include_side_questions: bool = True,
+        side_question_ids: list[str] | None = None,
     ) -> Path:
-        raw_body = json.dumps(
-            {
-                "conversation_ids": conversation_ids,
-                "include_children": include_children,
-                "include_side_questions": include_side_questions,
-            }
-        ).encode("utf-8")
+        payload: dict[str, Any] = {
+            "conversation_ids": conversation_ids,
+            "include_children": include_children,
+            "include_side_questions": include_side_questions,
+        }
+        if side_question_ids is not None:
+            payload["side_question_ids"] = side_question_ids
+        raw_body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/lan/export",
             data=raw_body,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Iterable
 
 
@@ -365,6 +366,25 @@ def extract_raw_summary_fork_parent(blob: bytes | None) -> str:
                 val = f.payload.decode("utf-8", errors="ignore").strip()
                 if val:
                     return val
+    except Exception:
+        return ""
+    return ""
+
+
+def extract_raw_summary_created_time(blob: bytes | None) -> str:
+    """Extract conversation creation timestamp (field 7 google.protobuf.Timestamp) as ISO-8601 UTC."""
+    if not blob:
+        return ""
+    try:
+        for f in decode_fields(blob):
+            if f.field_number == 7 and f.wire_type == 2:
+                sec: int | None = None
+                for sf in decode_fields(f.payload):
+                    if sf.field_number == 1 and sf.wire_type == 0:
+                        sec, _ = decode_varint(sf.payload, 0)
+                        break
+                if sec is not None and sec > 0:
+                    return datetime.fromtimestamp(sec, tz=timezone.utc).isoformat()
     except Exception:
         return ""
     return ""
